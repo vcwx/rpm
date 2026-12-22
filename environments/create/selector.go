@@ -1,6 +1,8 @@
 package create
 
 import (
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -70,14 +72,8 @@ func dependencySelectItems(refs []string, selected []string) []envtui.SelectionI
 }
 
 func groupedTargetItems(grouped map[string][]envtui.SelectionItem) []envtui.SelectionItem {
-	groups := make([]string, 0, len(grouped))
-	for group := range grouped {
-		groups = append(groups, group)
-	}
-	sort.Strings(groups)
-
 	items := make([]envtui.SelectionItem, 0)
-	for _, group := range groups {
+	for _, group := range slices.Sorted(maps.Keys(grouped)) {
 		children := grouped[group]
 		sort.Slice(children, func(i, j int) bool {
 			return children[i].Ref < children[j].Ref

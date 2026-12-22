@@ -5,9 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,10 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vcwx/rpm/actions"
 	rootconfig "github.com/vcwx/rpm/config"
-	"github.com/vcwx/rpm/environments/generator"
 	envruntime "github.com/vcwx/rpm/environments/runtime"
 	"github.com/vcwx/rpm/environments/runtime/docker"
-	envstarlark "github.com/vcwx/rpm/environments/starlark"
 )
 
 func TestIntegration_DependencyContainerLogs(t *testing.T) {
@@ -32,17 +28,8 @@ func TestIntegration_DependencyContainerLogs(t *testing.T) {
 	defer cancel()
 	blueprint := fmt.Sprintf("dependency-logs-%d", time.Now().UTC().UnixNano())
 	repoRoot := loadFixtureRepo(t, "dependency-logs")
+	writeRepoFile(t, repoRoot, filepath.Join(".rpm", "envs", blueprint, "config.yml"), "version: 1\nname: "+blueprint+"\ndependencies:\n  enabled: true\n  include:\n    - postgres\n    - nginx\n")
 	repo := rootconfig.NewConfigWithRepoFile(filepath.Join(repoRoot, "repo.yml"))
-	postgresReady := `timeout 90 sh -c 'until docker exec "$DOCKER_CONTAINER_NAME" pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done'`
-	nginxReady := `timeout 90 sh -c 'until docker exec "$DOCKER_CONTAINER_NAME" wget -q -O /dev/null http://127.0.0.1/; do sleep 1; done; i=0; while [ "$i" -lt 25 ]; do docker exec "$DOCKER_CONTAINER_NAME" wget -q -O /dev/null http://127.0.0.1/; i=$((i+1)); done'`
-	source := fmt.Sprintf(`
-rpm_environment(name = %s, live_reload = {"enabled": False, "debounce": "100ms"}, variables = {})
-rpm_dependency(ref = "postgres", name = "postgres", image = "postgres:17", env = {"POSTGRES_PASSWORD": "rpm-test"}, readiness_cmd = %s)
-rpm_dependency(ref = "nginx", name = "nginx", image = "nginx:1.27-alpine", readiness_cmd = %s)
-rpm_run(order = ["postgres", "nginx"])
-`, strconv.Quote(blueprint), strconv.Quote(postgresReady), strconv.Quote(nginxReady))
-	require.NoError(t, os.MkdirAll(filepath.Dir(generator.CachePath(repo, blueprint)), 0755))
-	require.NoError(t, os.WriteFile(generator.CachePath(repo, blueprint), []byte(source), 0644))
 	var output bytes.Buffer
 	action := actions.NewEnvAction(repo, &output, &output)
 
@@ -175,6 +162,15 @@ func (b *controlledLogBackend) FollowContainerLogs(ctx context.Context, _ string
 	return b.follow(ctx, stdout, stderr)
 }
 
+func (b *controlledLogBackend) WaitContainer(ctx context.Context, _ string) (int64, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+func (b *controlledLogBackend) StopContainer(context.Context, string) error {
+	return nil
+}
+
 func (b *controlledLogBackend) RemoveContainer(context.Context, string) error {
 	return nil
 }
@@ -187,10 +183,10 @@ func (b *controlledLogBackend) RemoveVolume(context.Context, string) error {
 	return nil
 }
 
-func dependencyLogPlan(name string) *envstarlark.RuntimePlan {
-	return &envstarlark.RuntimePlan{
-		Environment:  envstarlark.Environment{Name: name},
-		Dependencies: []envstarlark.Dependency{{Ref: "dependency", Name: "dependency", Image: "example:1"}},
+func dependencyLogPlan(name string) *envruntime.Plan {
+	return &envruntime.Plan{
+		Environment:  envruntime.Environment{Name: name},
+		Dependencies: []envruntime.Dependency{{Ref: "dependency", Name: "dependency", Image: "example:1"}},
 	}
 }
 

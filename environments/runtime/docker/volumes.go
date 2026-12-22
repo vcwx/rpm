@@ -9,7 +9,17 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/vcwx/rpm/files"
 )
+
+func namedVolumesPath(cacheDir string) string {
+	return filepath.Join(cacheDir, "env-volumes.json")
+}
+
+func anonymousVolumesPath(cacheDir string) string {
+	return filepath.Join(cacheDir, "env-anonymous-volumes.json")
+}
 
 type VolumeNamer interface {
 	Name(ctx context.Context, blueprint string, dependency string, path string) (string, error)
@@ -53,7 +63,7 @@ func (n *FileVolumeNamer) Name(_ context.Context, blueprint string, dependency s
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	cache, err := readVolumeCache(n.path)
+	cache, err := readVolumeCache[map[string]map[string]string](n.path)
 	if err != nil {
 		return "", err
 	}
@@ -67,8 +77,17 @@ func (n *FileVolumeNamer) Name(_ context.Context, blueprint string, dependency s
 	return name, nil
 }
 
+func recordAnonymousVolumes(path string, blueprint string, names []string) error {
+	cache, err := readVolumeCache[[]string](path)
+	if err != nil {
+		return err
+	}
+	cache[blueprint] = append(cache[blueprint], names...)
+	return writeVolumeCache(path, cache)
+}
+
 func PruneVolumeCache(path string, blueprint string) error {
-	cache, err := readVolumeCache(path)
+	cache, err := readVolumeCache[json.RawMessage](path)
 	if err != nil {
 		return err
 	}
@@ -100,50 +119,33 @@ func volumeName(cache volumeCache, projectName string, blueprint string, depende
 	return name, nil
 }
 
-func readVolumeCache(path string) (volumeCache, error) {
+func readVolumeCache[T any](path string) (map[string]T, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return make(volumeCache), nil
+			return make(map[string]T), nil
 		}
 		return nil, err
 	}
 	if len(data) == 0 {
-		return make(volumeCache), nil
+		return make(map[string]T), nil
 	}
-	var cache volumeCache
+	var cache map[string]T
 	if err := json.Unmarshal(data, &cache); err != nil {
 		return nil, err
 	}
 	if cache == nil {
-		cache = make(volumeCache)
+		cache = make(map[string]T)
 	}
 	return cache, nil
 }
 
-func writeVolumeCache(path string, cache volumeCache) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
+func writeVolumeCache[T any](path string, cache map[string]T) error {
 	data, err := json.MarshalIndent(cache, "", "  ")
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".env-volumes-*.json")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, path)
+	return files.WriteAtomic(path, append(data, '\n'), 0600)
 }
 
 func randomSixDigits() (string, error) {

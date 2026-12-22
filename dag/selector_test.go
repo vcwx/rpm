@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 
 	"github.com/vcwx/rpm/models"
 )
@@ -66,67 +65,6 @@ func TestSelector_SelectBySuffix(t *testing.T) {
 				ids[i] = n.ID
 			}
 			assert.ElementsMatch(t, tt.expectedIDs, ids)
-		})
-	}
-}
-
-func TestSelector_SelectByIDs(t *testing.T) {
-	g := setupTestGraph()
-	s := NewSelector(g, "/repo")
-
-	tests := []struct {
-		name        string
-		ids         []string
-		expectError bool
-		expectedIDs []string
-	}{
-		{
-			name:        "single valid ID",
-			ids:         []string{"core:app_build"},
-			expectError: false,
-			expectedIDs: []string{"core:app_build"},
-		},
-		{
-			name:        "multiple valid IDs",
-			ids:         []string{"core:app_build", "api:server_build"},
-			expectError: false,
-			expectedIDs: []string{"core:app_build", "api:server_build"},
-		},
-		{
-			name:        "invalid ID",
-			ids:         []string{"nonexistent:target"},
-			expectError: true,
-			expectedIDs: nil,
-		},
-		{
-			name:        "empty IDs",
-			ids:         []string{},
-			expectError: false,
-			expectedIDs: []string{},
-		},
-		{
-			name:        "mix of valid and invalid",
-			ids:         []string{"core:app_build", "nonexistent:target"},
-			expectError: true,
-			expectedIDs: nil,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			selected, err := s.SelectByIDs(tt.ids)
-			if tt.expectError {
-				require.Error(t, err)
-				var targetErr *TargetNotFoundError
-				assert.ErrorAs(t, err, &targetErr)
-			} else {
-				require.NoError(t, err)
-				ids := make([]string, len(selected))
-				for i, n := range selected {
-					ids[i] = n.ID
-				}
-				assert.ElementsMatch(t, tt.expectedIDs, ids)
-			}
 		})
 	}
 }
@@ -268,53 +206,6 @@ func TestTargetNotFoundError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			err := &TargetNotFoundError{ID: tt.id}
 			assert.Equal(t, tt.expected, err.Error())
-		})
-	}
-}
-
-func TestSimpleGlobMatch(t *testing.T) {
-	tests := []struct {
-		name     string
-		pattern  string
-		path     string
-		expected bool
-	}{
-		{
-			name:     "match all go files",
-			pattern:  "/repo/src/**/*.go",
-			path:     "/repo/src/pkg/main.go",
-			expected: true,
-		},
-		{
-			name:     "no match wrong extension",
-			pattern:  "/repo/src/**/*.go",
-			path:     "/repo/src/pkg/main.py",
-			expected: false,
-		},
-		{
-			name:     "match with empty suffix",
-			pattern:  "/repo/src/**",
-			path:     "/repo/src/anything",
-			expected: true,
-		},
-		{
-			name:     "no match wrong prefix",
-			pattern:  "/repo/src/**/*.go",
-			path:     "/other/src/main.go",
-			expected: false,
-		},
-		{
-			name:     "match with slash suffix",
-			pattern:  "/repo/src/**/",
-			path:     "/repo/src/pkg/main.go",
-			expected: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := simpleGlobMatch(tt.pattern, tt.path)
-			assert.Equal(t, tt.expected, result)
 		})
 	}
 }

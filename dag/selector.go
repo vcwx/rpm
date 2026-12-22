@@ -2,10 +2,11 @@ package dag
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/vcwx/rpm/glob"
 	"github.com/vcwx/rpm/models"
-	"github.com/vcwx/rpm/pathsafe"
 )
 
 type Selector struct {
@@ -22,7 +23,7 @@ func NewSelector(graph *Graph, repoRoot string) *Selector {
 
 func (s *Selector) SelectBySuffix(suffix string) []*Node {
 	var selected []*Node
-	for _, node := range s.graph.Nodes {
+	for _, node := range s.graph.SortedNodes() {
 		if strings.HasSuffix(node.Target.Name, suffix) {
 			selected = append(selected, node)
 		}
@@ -30,22 +31,10 @@ func (s *Selector) SelectBySuffix(suffix string) []*Node {
 	return selected
 }
 
-func (s *Selector) SelectByIDs(ids []string) ([]*Node, error) {
-	var selected []*Node
-	for _, id := range ids {
-		node, ok := s.graph.Nodes[id]
-		if !ok {
-			return nil, &TargetNotFoundError{ID: id}
-		}
-		selected = append(selected, node)
-	}
-	return selected, nil
-}
-
 func (s *Selector) SelectByBundleWithSuffix(bundleName, suffix string) []*Node {
 	var selected []*Node
 	prefix := bundleName + ":"
-	for _, node := range s.graph.Nodes {
+	for _, node := range s.graph.SortedNodes() {
 		if strings.HasPrefix(node.ID, prefix) && strings.HasSuffix(node.Target.Name, suffix) {
 			selected = append(selected, node)
 		}
@@ -84,72 +73,38 @@ func (s *Selector) ResolveTargetRefs(refs []string, suffix string) []string {
 }
 
 func (s *Selector) SelectAffected(changedFiles []string) []*Node {
-	affected := make(map[string]*Node)
+	affected := NewGraph()
 
-	for _, node := range s.graph.Nodes {
+	for _, node := range s.graph.SortedNodes() {
 		if s.isAffected(node.Target, changedFiles) {
-			affected[node.ID] = node
+			affected.Nodes[node.ID] = node
 			for _, desc := range s.graph.Descendants(node.ID) {
-				affected[desc.ID] = desc
+				affected.Nodes[desc.ID] = desc
 			}
 		}
 	}
 
-	var result []*Node
-	for _, node := range affected {
-		result = append(result, node)
-	}
-	return result
+	return affected.SortedNodes()
 }
 
 func (s *Selector) isAffected(target *models.Target, changedFiles []string) bool {
-	bundlePath := filepath.Join(s.repoRoot, target.BundlePath)
+	bundleRoot := filepath.Join(s.repoRoot, target.BundlePath)
+	if slices.Contains(changedFiles, filepath.Join(bundleRoot, "rpm.yml")) {
+		return true
+	}
 
-	for _, changed := range changedFiles {
-		for _, pattern := range target.In {
-			fullPattern := pattern
-			if strings.HasPrefix(pattern, "./") {
-				fullPattern = filepath.Join(bundlePath, pattern[2:])
-			} else if !filepath.IsAbs(pattern) && !strings.HasPrefix(pattern, "//") {
-				fullPattern = filepath.Join(bundlePath, pattern)
-			} else if strings.HasPrefix(pattern, "//") {
-				fullPattern = filepath.Join(s.repoRoot, pattern[2:])
-			}
+	outputs := glob.ResolveOutputs(s.repoRoot, bundleRoot, target.Out)
 
-			matched, err := filepath.Match(fullPattern, changed)
-			if err == nil && matched {
+	for _, pattern := range target.In {
+		fullPattern := glob.Resolve(s.repoRoot, bundleRoot, pattern)
+		for _, changed := range changedFiles {
+			if glob.MatchInput(fullPattern, outputs, changed) {
 				return true
-			}
-
-			if strings.Contains(fullPattern, "**") {
-				if simpleGlobMatch(fullPattern, changed) {
-					return true
-				}
 			}
 		}
 	}
 
 	return false
-}
-
-func simpleGlobMatch(pattern, path string) bool {
-	parts := strings.Split(pattern, "**")
-	if len(parts) != 2 {
-		return false
-	}
-
-	prefix := parts[0]
-	suffix := strings.TrimPrefix(parts[1], "/")
-
-	if !strings.HasPrefix(path, prefix) {
-		return false
-	}
-
-	if suffix == "" {
-		return true
-	}
-
-	return pathsafe.MatchSuffix(suffix, strings.TrimPrefix(path, prefix))
 }
 
 type TargetNotFoundError struct {

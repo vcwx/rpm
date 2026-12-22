@@ -31,9 +31,7 @@ func (a *TestAction) Execute(ctx context.Context, targetIDs []string) (*models.R
 	start := time.Now()
 	result := &models.Result{}
 
-	subgraph := a.graph.SubgraphFor(targetIDs)
-
-	sorted, err := subgraph.TopologicalSort()
+	sorted, err := a.graph.SubgraphFor(targetIDs).TopologicalSort()
 	if err != nil {
 		return nil, err
 	}

@@ -110,7 +110,7 @@ func TestReuseExistingContainerStartsStoppedContainer(t *testing.T) {
 	cli := &fakeSDKClient{}
 	found := &container.Summary{ID: "abc123", State: "exited"}
 
-	state, reused, err := reuseExistingContainer(context.Background(), cli, found, ContainerSpec{Name: "rpm-dev-redis"})
+	state, reused, err := sdkBackend{}.reuseExistingContainer(context.Background(), cli, found, ContainerSpec{Name: "rpm-dev-redis"})
 
 	require.NoError(t, err)
 	assert.True(t, reused)
@@ -122,7 +122,7 @@ func TestReuseExistingContainerRemovesContainerThatCannotStart(t *testing.T) {
 	cli := &fakeSDKClient{startErr: errors.New("failed to bind host port: address already in use")}
 	found := &container.Summary{ID: "abc123", State: "created"}
 
-	state, reused, err := reuseExistingContainer(context.Background(), cli, found, ContainerSpec{Name: "rpm-dev-redis"})
+	state, reused, err := sdkBackend{}.reuseExistingContainer(context.Background(), cli, found, ContainerSpec{Name: "rpm-dev-redis"})
 
 	require.NoError(t, err)
 	assert.False(t, reused)
@@ -134,7 +134,7 @@ func TestReuseExistingContainerReportsRunningContainerWithoutStart(t *testing.T)
 	cli := &fakeSDKClient{}
 	found := &container.Summary{ID: "abc123", State: "running"}
 
-	state, reused, err := reuseExistingContainer(context.Background(), cli, found, ContainerSpec{Name: "rpm-dev-redis"})
+	state, reused, err := sdkBackend{}.reuseExistingContainer(context.Background(), cli, found, ContainerSpec{Name: "rpm-dev-redis"})
 
 	require.NoError(t, err)
 	assert.True(t, reused)

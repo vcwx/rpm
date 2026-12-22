@@ -1,5 +1,7 @@
 package models
 
+import "time"
+
 type EnvironmentBlueprint struct {
 	Version          int
 	Name             string
@@ -23,6 +25,7 @@ type EnvironmentDependency struct {
 	Ports        []string
 	Volumes      []string
 	ReadinessCmd string
+	StopTimeout  *time.Duration
 }
 
 type DependencyPolicy struct {

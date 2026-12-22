@@ -1,0 +1,6 @@
+version: 1
+name: dev
+live_reload:
+  enabled: false
+targets:
+  - ref: app:api_serve

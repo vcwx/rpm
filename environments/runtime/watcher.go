@@ -2,11 +2,9 @@ package runtime
 
 import (
 	"context"
-	"path/filepath"
 	"time"
 
-	envstarlark "github.com/vcwx/rpm/environments/starlark"
-	"github.com/vcwx/rpm/watcher"
+	"github.com/vcwx/rpm/reload"
 )
 
 type WatcherFactory struct{}
@@ -15,44 +13,10 @@ func NewWatcherFactory() *WatcherFactory {
 	return &WatcherFactory{}
 }
 
-func (WatcherFactory) Watch(ctx context.Context, watches []envstarlark.Watch, debounce time.Duration, onChange func(target string, path string)) error {
-	type targetWatch struct {
-		target string
-		roots  []string
-		ignore []string
-	}
-	entries := make([]targetWatch, 0, len(watches))
+func (WatcherFactory) Watch(ctx context.Context, watches []Watch, debounce time.Duration, onChange func(reload.Change)) error {
+	targets := make([]reload.Target, 0, len(watches))
 	for _, watch := range watches {
-		roots := make([]string, 0, len(watch.Roots))
-		for _, root := range watch.Roots {
-			if matches, err := filepath.Glob(root); err == nil && len(matches) > 0 {
-				roots = append(roots, matches...)
-				continue
-			}
-			roots = append(roots, root)
-		}
-		entries = append(entries, targetWatch{target: watch.Target, roots: roots, ignore: watch.Ignore})
+		targets = append(targets, reload.Target{Ref: watch.Target, Patterns: watch.Roots, Ignore: watch.Ignore})
 	}
-
-	errCh := make(chan error, len(entries))
-	for _, entry := range entries {
-		w, err := watcher.NewWatcherWithDebounce(entry.roots, entry.ignore, debounce)
-		if err != nil {
-			return err
-		}
-		entry := entry
-		w.OnChange(func(path string) {
-			onChange(entry.target, path)
-		})
-		go func() {
-			errCh <- w.Start(ctx)
-		}()
-	}
-
-	select {
-	case <-ctx.Done():
-		return nil
-	case err := <-errCh:
-		return err
-	}
+	return reload.Watch(ctx, targets, debounce, onChange)
 }

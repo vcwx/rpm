@@ -59,9 +59,14 @@ func loadRepoConfig(path string) *RepoConfig {
 }
 
 func discoverBundles(repoRoot string, ignore []string, repoDeps map[string]bool) []*models.Bundle {
+	tracked, err := git.TrackedDirs(repoRoot)
+	if err != nil {
+		panic(fmt.Sprintf("failed to list tracked directories: %v", err))
+	}
+
 	var paths []string
 
-	err := filepath.Walk(repoRoot, func(path string, info os.FileInfo, err error) error {
+	err = filepath.WalkDir(repoRoot, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -76,25 +81,21 @@ func discoverBundles(repoRoot string, ignore []string, repoDeps map[string]bool)
 				panic(fmt.Sprintf("invalid ignore pattern %q: %v", pattern, matchErr))
 			}
 			if skip {
-				if info.IsDir() {
+				if entry.IsDir() {
 					return filepath.SkipDir
 				}
 				return nil
 			}
 		}
 
-		if info.IsDir() {
-			tracked, err := git.IsTracked(path)
-			if err != nil {
-				return err
-			}
-			if !tracked {
+		if entry.IsDir() {
+			if !tracked(relPath) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 
-		if info.Name() == "rpm.yml" {
+		if entry.Name() == "rpm.yml" {
 			paths = append(paths, path)
 		}
 
@@ -202,7 +203,7 @@ func validateRepoConfigSchema(k *koanf.Koanf, path string) {
 			continue
 		}
 		parts := strings.Split(key, ".")
-		if len(parts) >= 2 && parts[1] != "vars" && parts[1] != "deps" {
+		if len(parts) >= 2 && parts[1] != "vars" && parts[1] != "deps" && parts[1] != "clean-volumes" {
 			panic(fmt.Sprintf("invalid repo.yml at %s: repo.yml env variables must be declared under env.vars", path))
 		}
 	}

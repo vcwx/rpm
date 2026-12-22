@@ -2,16 +2,12 @@ package subcmds
 
 import (
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/vcwx/rpm/config"
 	"github.com/vcwx/rpm/dag"
 	envconfig "github.com/vcwx/rpm/environments/config"
-	"github.com/vcwx/rpm/environments/generator"
-	"github.com/vcwx/rpm/models"
 
-	"github.com/pkg/errors"
 	"github.com/urfave/cli/v2"
 )
 
@@ -47,7 +43,6 @@ type cmdValidator struct {
 	trailingStrings map[string][]string
 	trailingBools   map[string]bool
 	boolAssignments map[string]bool
-	blueprint       *models.EnvironmentBlueprint
 	targetIds       []string
 	format          string
 }
@@ -147,26 +142,8 @@ func (v cmdValidator) loadBlueprint() cmdValidator {
 	if v.cfg == nil || v.argument == "" {
 		return v
 	}
-	blueprint, err := envconfig.LoadBlueprint(v.cfg, v.argument)
-	if err != nil {
+	if _, err := envconfig.LoadBlueprint(v.cfg, v.argument); err != nil {
 		v.failures = append(v.failures, err)
-		return v
-	}
-	v.blueprint = blueprint
-	return v
-}
-
-func (v cmdValidator) requireGeneratedEnvironment() cmdValidator {
-	if v.cfg == nil || v.argument == "" {
-		return v
-	}
-	path := generator.CachePath(v.cfg, v.argument)
-	if _, err := os.Stat(path); err != nil {
-		if os.IsNotExist(err) {
-			v.failures = append(v.failures, errors.Wrapf(err, "generated Starlark not found at %s; run `rpm env render %s`", path, v.argument))
-			return v
-		}
-		v.failures = append(v.failures, errors.Wrapf(err, "failed to stat generated Starlark %s", path))
 	}
 	return v
 }
@@ -246,7 +223,7 @@ func trailingFlags(args []string) (string, map[string][]string, map[string]bool,
 			continue
 		}
 		switch flag {
-		case "target", "before", "target-reload", "add-target", "remove-target", "add-before", "remove-before", "include-dep", "exclude-dep", "out":
+		case "target", "before", "target-reload", "add-target", "remove-target", "add-before", "remove-before", "include-dep", "exclude-dep":
 			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
 				return argument, values, bools, fmt.Errorf("--%s requires a value", flag)
 			}

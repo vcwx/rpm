@@ -37,7 +37,7 @@ before:
 	require.NoError(t, err)
 	assert.Equal(t, "local", blueprint.Name)
 	assert.False(t, blueprint.ReloadPolicy.Enabled)
-	assert.Equal(t, "100ms", blueprint.ReloadPolicy.Debounce)
+	assert.Equal(t, "200ms", blueprint.ReloadPolicy.Debounce)
 	require.Len(t, blueprint.Targets, 1)
 	assert.Equal(t, "api:serve", blueprint.Targets[0].Ref)
 	assert.True(t, *blueprint.Targets[0].Reload)
@@ -271,7 +271,7 @@ targets:
 
 	require.NoError(t, err)
 	assert.True(t, blueprint.ReloadPolicy.Enabled)
-	assert.Equal(t, "100ms", blueprint.ReloadPolicy.Debounce)
+	assert.Equal(t, "200ms", blueprint.ReloadPolicy.Debounce)
 }
 
 func TestLoadBlueprintDependencyPolicy(t *testing.T) {

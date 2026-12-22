@@ -3,6 +3,8 @@ package subcmds
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/vcwx/rpm/config"
@@ -52,66 +54,81 @@ func GraphCmd() *cli.Command {
 				targetID = validator.targetIds[0]
 			}
 
-			switch format {
-			case "json":
-				return printJSON(graph, targetID)
-			case "dot":
-				return printDot(graph, targetID, reverse)
-			default:
-				return printText(cfg, graph, targetID, reverse)
+			output, err := formatGraph(format, cfg, graph, targetID, reverse)
+			if err != nil {
+				return err
 			}
+			_, err = fmt.Fprint(ctx.App.Writer, output)
+			return err
 		},
 	}
 }
 
-func printText(cfg *config.Config, graph *dag.Graph, targetID string, reverse bool) error {
-	bundleNames := make(map[string]bool)
-	for name := range cfg.Bundles() {
-		bundleNames[name] = true
+func formatGraph(format string, cfg *config.Config, graph *dag.Graph, targetID string, reverse bool) (string, error) {
+	switch format {
+	case "json":
+		return formatJSON(requestedGraph(graph, targetID, reverse))
+	case "dot":
+		return formatDot(requestedGraph(graph, targetID, reverse), reverse), nil
+	default:
+		return formatText(cfg, graph, targetID, reverse)
 	}
+}
 
-	fmt.Println("Bundles:")
-	for name := range bundleNames {
-		fmt.Printf("  - %s\n", name)
+func requestedGraph(graph *dag.Graph, targetID string, reverse bool) *dag.Graph {
+	if targetID == "" {
+		return graph
 	}
-	fmt.Println()
+	if reverse {
+		return graph.Subgraph(append(graph.Descendants(targetID), graph.Nodes[targetID]))
+	}
+	return graph.SubgraphFor([]string{targetID})
+}
+
+func formatText(cfg *config.Config, graph *dag.Graph, targetID string, reverse bool) (string, error) {
+	out := &strings.Builder{}
+	fmt.Fprintln(out, "Bundles:")
+	for _, name := range slices.Sorted(maps.Keys(cfg.Bundles())) {
+		fmt.Fprintf(out, "  - %s\n", name)
+	}
+	fmt.Fprintln(out)
 
 	if targetID != "" {
 		node, ok := graph.Nodes[targetID]
 		if !ok {
-			return cli.Exit("error: target not found: "+targetID, 1)
+			return "", cli.Exit("error: target not found: "+targetID, 1)
 		}
 
-		fmt.Printf("Target: %s\n", node.ID)
+		fmt.Fprintf(out, "Target: %s\n", node.ID)
 		if reverse {
-			fmt.Println("Dependents:")
-			printNodeTree(graph.Descendants(node.ID), "  ")
+			fmt.Fprintln(out, "Dependents:")
+			writeNodeTree(out, graph.Descendants(node.ID), "  ")
 		} else {
-			fmt.Println("Dependencies:")
-			printNodeTree(node.Deps, "  ")
+			fmt.Fprintln(out, "Dependencies:")
+			writeNodeTree(out, node.Deps, "  ")
 		}
-		return nil
+		return out.String(), nil
 	}
 
-	fmt.Println("Targets:")
-	for _, node := range graph.Nodes {
+	fmt.Fprintln(out, "Targets:")
+	for _, node := range graph.SortedNodes() {
 		deps := make([]string, len(node.Deps))
 		for i, d := range node.Deps {
 			deps[i] = d.ID
 		}
 		if len(deps) > 0 {
-			fmt.Printf("  %s -> [%s]\n", node.ID, strings.Join(deps, ", "))
+			fmt.Fprintf(out, "  %s -> [%s]\n", node.ID, strings.Join(deps, ", "))
 		} else {
-			fmt.Printf("  %s\n", node.ID)
+			fmt.Fprintf(out, "  %s\n", node.ID)
 		}
 	}
 
-	return nil
+	return out.String(), nil
 }
 
-func printNodeTree(nodes []*dag.Node, indent string) {
+func writeNodeTree(out *strings.Builder, nodes []*dag.Node, indent string) {
 	for _, n := range nodes {
-		fmt.Printf("%s- %s\n", indent, n.ID)
+		fmt.Fprintf(out, "%s- %s\n", indent, n.ID)
 	}
 }
 
@@ -131,22 +148,13 @@ type EdgeJSON struct {
 	To   string `json:"to"`
 }
 
-func printJSON(graph *dag.Graph, targetID string) error {
-	var nodesToInclude map[string]*dag.Node
-
-	if targetID != "" {
-		subgraph := graph.SubgraphFor([]string{targetID})
-		nodesToInclude = subgraph.Nodes
-	} else {
-		nodesToInclude = graph.Nodes
-	}
-
+func formatJSON(graph *dag.Graph) (string, error) {
 	output := GraphJSON{
-		Nodes: make([]NodeJSON, 0, len(nodesToInclude)),
+		Nodes: make([]NodeJSON, 0, len(graph.Nodes)),
 		Edges: make([]EdgeJSON, 0),
 	}
 
-	for _, node := range nodesToInclude {
+	for _, node := range graph.SortedNodes() {
 		parts := strings.Split(node.ID, ":")
 		output.Nodes = append(output.Nodes, NodeJSON{
 			ID:     node.ID,
@@ -155,39 +163,37 @@ func printJSON(graph *dag.Graph, targetID string) error {
 		})
 
 		for _, dep := range node.Deps {
-			if _, ok := nodesToInclude[dep.ID]; ok {
-				output.Edges = append(output.Edges, EdgeJSON{
-					From: node.ID,
-					To:   dep.ID,
-				})
-			}
+			output.Edges = append(output.Edges, EdgeJSON{
+				From: node.ID,
+				To:   dep.ID,
+			})
 		}
 	}
 
 	data, err := json.MarshalIndent(output, "", "  ")
 	if err != nil {
-		return err
+		return "", err
 	}
 
-	fmt.Println(string(data))
-	return nil
+	return string(data) + "\n", nil
 }
 
-func printDot(graph *dag.Graph, targetID string, reverse bool) error {
-	fmt.Println("digraph rpm {")
-	fmt.Println("  rankdir=LR;")
+func formatDot(graph *dag.Graph, reverse bool) string {
+	out := &strings.Builder{}
+	fmt.Fprintln(out, "digraph rpm {")
+	fmt.Fprintln(out, "  rankdir=LR;")
 
-	for _, node := range graph.Nodes {
-		fmt.Printf("  \"%s\";\n", node.ID)
+	for _, node := range graph.SortedNodes() {
+		fmt.Fprintf(out, "  \"%s\";\n", node.ID)
 		for _, dep := range node.Deps {
 			if reverse {
-				fmt.Printf("  \"%s\" -> \"%s\";\n", dep.ID, node.ID)
+				fmt.Fprintf(out, "  \"%s\" -> \"%s\";\n", dep.ID, node.ID)
 			} else {
-				fmt.Printf("  \"%s\" -> \"%s\";\n", node.ID, dep.ID)
+				fmt.Fprintf(out, "  \"%s\" -> \"%s\";\n", node.ID, dep.ID)
 			}
 		}
 	}
 
-	fmt.Println("}")
-	return nil
+	fmt.Fprintln(out, "}")
+	return out.String()
 }

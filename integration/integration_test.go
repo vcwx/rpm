@@ -21,12 +21,8 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 	"github.com/vcwx/rpm/actions"
 	rootconfig "github.com/vcwx/rpm/config"
-	envconfig "github.com/vcwx/rpm/environments/config"
-	"github.com/vcwx/rpm/environments/generator"
 	envruntime "github.com/vcwx/rpm/environments/runtime"
 	"github.com/vcwx/rpm/environments/runtime/docker"
-	"github.com/vcwx/rpm/environments/spec"
-	envstarlark "github.com/vcwx/rpm/environments/starlark"
 )
 
 func buildRpmBinary(t *testing.T) string {
@@ -39,7 +35,7 @@ func buildRpmBinary(t *testing.T) string {
 	t.Logf("Building rpm from: %s", rpmDir)
 	t.Logf("Output binary: %s", binaryPath)
 
-	cmd := exec.Command("go", "build", "-a", "-o", binaryPath, ".")
+	cmd := exec.Command("go", "build", "-o", binaryPath, ".")
 	cmd.Dir = rpmDir
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64")
 	output, err := cmd.CombinedOutput()
@@ -137,13 +133,6 @@ func TestIntegration_EnvUpOrdersTargetsAndWaitsForReadiness(t *testing.T) {
 	t.Parallel()
 
 	repo := newOrderedEnvironmentRepo(t)
-	blueprint, err := envconfig.LoadBlueprint(repo, "ordered")
-	require.NoError(t, err)
-	resolved, err := spec.Resolve(repo, blueprint)
-	require.NoError(t, err)
-	_, err = generator.Write(repo, resolved, "")
-	require.NoError(t, err)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var output bytes.Buffer
@@ -160,7 +149,7 @@ func TestIntegration_EnvUpOrdersTargetsAndWaitsForReadiness(t *testing.T) {
 	}()
 
 	waitForFile(t, ctx, filepath.Join(repo.RepoRoot(), "readiness.entered"))
-	_, err = os.Stat(filepath.Join(repo.RepoRoot(), "baseline.started"))
+	_, err := os.Stat(filepath.Join(repo.RepoRoot(), "baseline.started"))
 	require.ErrorIs(t, err, fs.ErrNotExist)
 	require.NoError(t, os.WriteFile(filepath.Join(repo.RepoRoot(), "readiness.release"), nil, 0644))
 
@@ -262,12 +251,8 @@ func loadFixtureRepo(t *testing.T, name string) string {
 
 func gitInitRepo(t *testing.T, dir string) {
 	t.Helper()
-	cmd := exec.Command("git", "init", "--quiet")
-	cmd.Dir = dir
-	require.NoError(t, cmd.Run())
-	cmd = exec.Command("git", "add", ".")
-	cmd.Dir = dir
-	require.NoError(t, cmd.Run())
+	runGit(t, dir, "init", "--quiet")
+	runGit(t, dir, "add", ".")
 }
 
 func newOrderedEnvironmentRepo(t *testing.T) *rootconfig.Config {
@@ -312,6 +297,7 @@ func removeSampleRepoVolumes() {
 
 func TestIntegration_EnvHelp(t *testing.T) {
 	shouldSkip(t)
+	t.Parallel()
 
 	ctx := context.Background()
 	ctr := startTestContainer(t, ctx)
@@ -331,13 +317,13 @@ func TestIntegration_EnvHelp(t *testing.T) {
 	assert.Contains(t, output, "create")
 	assert.Contains(t, output, "edit")
 	assert.Contains(t, output, "validate")
-	assert.Contains(t, output, "render")
 	assert.Contains(t, output, "up")
 	assert.Contains(t, output, "down")
 }
 
 func TestIntegration_EnvUpNonInteractiveNoDepsNoReload(t *testing.T) {
 	shouldSkip(t)
+	t.Parallel()
 
 	ctx := context.Background()
 	ctr := startTestContainer(t, ctx)
@@ -384,6 +370,7 @@ func TestIntegration_EnvUpNonInteractiveNoDepsNoReload(t *testing.T) {
 
 func TestIntegration_EnvCommandsEndToEnd(t *testing.T) {
 	shouldSkip(t)
+	t.Parallel()
 
 	ctx := context.Background()
 	ctr := startTestContainer(t, ctx)
@@ -391,15 +378,6 @@ func TestIntegration_EnvCommandsEndToEnd(t *testing.T) {
 
 	validate := runWorkspaceCommand(t, ctx, ctr, "rpm env validate local-stack")
 	assert.Zero(t, validate.exitCode, validate.output)
-
-	render := runWorkspaceCommand(t, ctx, ctr, "rpm env render local-stack")
-	assert.Zero(t, render.exitCode, render.output)
-
-	golden, err := os.ReadFile(filepath.Join("testdata", "golden", "local-stack.star"))
-	require.NoError(t, err)
-	rendered := runWorkspaceCommand(t, ctx, ctr, "sed 's#${REPO_ROOT}#<repo>#g' .rpm/envs/local-stack/runtime.gen.star")
-	assert.Zero(t, rendered.exitCode, rendered.output)
-	assert.Equal(t, string(golden), rendered.output)
 
 	create := runWorkspaceCommand(t, ctx, ctr, "rpm env create --non-interactive smoke --target go-app:echo-123 --deps")
 	assert.Zero(t, create.exitCode, create.output)
@@ -417,6 +395,7 @@ func TestIntegration_EnvCommandsEndToEnd(t *testing.T) {
 
 func TestIntegration_BuildCommand(t *testing.T) {
 	shouldSkip(t)
+	t.Parallel()
 
 	ctx := context.Background()
 	ctr := startTestContainer(t, ctx)
@@ -507,6 +486,7 @@ func stripDockerStreamHeaders(output string) string {
 
 func TestIntegration_TargetResolution(t *testing.T) {
 	shouldSkip(t)
+	t.Parallel()
 
 	ctx := context.Background()
 	ctr := startTestContainer(t, ctx)
@@ -560,6 +540,7 @@ func TestIntegration_TargetResolution(t *testing.T) {
 
 func TestIntegration_WorkingDirectory(t *testing.T) {
 	shouldSkip(t)
+	t.Parallel()
 
 	ctx := context.Background()
 	ctr := startTestContainer(t, ctx)
@@ -580,6 +561,7 @@ func TestIntegration_WorkingDirectory(t *testing.T) {
 
 func TestIntegration_ErrorHandling(t *testing.T) {
 	shouldSkip(t)
+	t.Parallel()
 
 	ctx := context.Background()
 	ctr := startTestContainer(t, ctx)
@@ -636,8 +618,8 @@ func TestUpStartsSharedDependencyWithNetworkVolumeEnvPortsAndBinds(t *testing.T)
 	runner := docker.NewCLI(docker.Options{Backend: backend, VolumeNamer: fixedVolumeNamer{
 		names: map[string]string{"local-stack|postgres|/var/lib/postgresql/data": "sample-repo-postgres-local-stack-123456"},
 	}})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:     "postgres",
 			Name:    "postgres",
 			Image:   "postgres:16",
@@ -671,8 +653,8 @@ func TestUpReusesExistingDockerNetwork(t *testing.T) {
 
 	backend := &recordingBackend{}
 	runner := docker.NewCLI(docker.Options{Backend: backend})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:   "postgres",
 			Name:  "postgres",
 			Image: "postgres:16",
@@ -704,8 +686,8 @@ func TestUpAllocatesDynamicHostPortForSingleContainerPort(t *testing.T) {
 			port: 49152,
 		},
 	})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:   "postgres",
 			Name:  "postgres",
 			Image: "postgres:16",
@@ -735,8 +717,8 @@ func TestUpAllocatesDynamicHostPortsForMultipleBarePorts(t *testing.T) {
 			port: 49152,
 		},
 	})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:   "mailhog",
 			Name:  "mailhog",
 			Image: "mailhog/mailhog:v1.0.1",
@@ -769,8 +751,8 @@ func TestUpMixesExplicitAndDynamicDependencyPorts(t *testing.T) {
 			port: 49153,
 		},
 	})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{
 			{
 				Ref:   "redis",
 				Name:  "redis",
@@ -784,7 +766,7 @@ func TestUpMixesExplicitAndDynamicDependencyPorts(t *testing.T) {
 				Ports: []string{"1025"},
 			},
 		},
-		Targets: []envstarlark.TargetProcess{
+		Targets: []envruntime.TargetProcess{
 			{Ref: "python-app:echo-456"},
 			{Ref: "ts-app:web"},
 		},
@@ -818,8 +800,8 @@ func TestUpUsesHostPortFromExplicitHostBinding(t *testing.T) {
 
 	backend := &recordingBackend{}
 	runner := docker.NewCLI(docker.Options{Backend: backend})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:   "postgres",
 			Name:  "postgres",
 			Image: "postgres:16",
@@ -849,8 +831,8 @@ func TestUpUsesCustomPortEnvName(t *testing.T) {
 			port: 49152,
 		},
 	})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:   "mongodb",
 			Name:  "mongodb",
 			Image: "mongo:8.0.23-noble",
@@ -883,8 +865,8 @@ func TestUpRunsDependencyReadinessWithContainerNameAndResolvedPorts(t *testing.T
 			port: 49152,
 		},
 	})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:          "postgres",
 			Name:         "postgres",
 			Image:        "postgres:16",
@@ -914,8 +896,8 @@ func TestUpReturnsDependencyReadinessFailure(t *testing.T) {
 	backend := &recordingBackend{}
 	readiness := &recordingReadinessRunner{err: assert.AnError}
 	runner := docker.NewCLI(docker.Options{Backend: backend, ReadinessRunner: readiness})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:          "postgres",
 			Name:         "postgres",
 			Image:        "postgres:16",
@@ -948,8 +930,8 @@ func TestIntegration_UpCancellationDuringDependencyReadinessRollsBackWithLiveCon
 	backend := &recordingBackend{}
 	readiness := &recordingReadinessRunner{cancel: cancel}
 	runner := docker.NewCLI(docker.Options{Backend: backend, ReadinessRunner: readiness})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:          "postgres",
 			Name:         "postgres",
 			Image:        "postgres:16",
@@ -974,8 +956,8 @@ func TestUpRejectsInvalidCustomPortEnvName(t *testing.T) {
 
 	backend := &recordingBackend{}
 	runner := docker.NewCLI(docker.Options{Backend: backend})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:   "mongodb",
 			Name:  "mongodb",
 			Image: "mongo:8.0.23-noble",
@@ -1001,8 +983,8 @@ func TestUpBuildsOneDockerContainerPerDependency(t *testing.T) {
 			names: map[string]string{"dev|postgres|/var/lib/postgresql/data": "sample-repo-postgres-dev-123456"},
 		},
 	})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{
 			{
 				Ref:   "mongodb",
 				Name:  "mongodb",
@@ -1076,15 +1058,15 @@ func TestUpCollapsesIdenticalDuplicateDependencies(t *testing.T) {
 
 	backend := &recordingBackend{}
 	runner := docker.NewCLI(docker.Options{Backend: backend})
-	dependency := envstarlark.Dependency{
+	dependency := envruntime.Dependency{
 		Ref:          "rabbitmq",
 		Name:         "rabbitmq",
 		Image:        "rabbitmq:4.1.3",
 		Ports:        []string{"5672:5672"},
 		ReadinessCmd: "true",
 	}
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{dependency, dependency},
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{dependency, dependency},
 	}
 
 	startup, err := runner.Up(context.Background(), "dev", plan)
@@ -1108,8 +1090,8 @@ func TestUpRejectsConflictingDuplicateDependencyContainersBeforeStartup(t *testi
 
 	backend := &recordingBackend{}
 	runner := docker.NewCLI(docker.Options{Backend: backend})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{
 			{Ref: "rabbitmq", Name: "rabbitmq", Image: "rabbitmq:4.1.3", Ports: []string{"5672:5672"}},
 			{Ref: "rabbitmq-alt", Name: "rabbitmq", Image: "rabbitmq:3-management", Ports: []string{"5673:5672"}},
 		},
@@ -1134,8 +1116,8 @@ func TestUpStartsExistingStoppedDependencyContainer(t *testing.T) {
 	}
 	readiness := &recordingReadinessRunner{}
 	runner := docker.NewCLI(docker.Options{Backend: backend, ReadinessRunner: readiness})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:          "rabbitmq",
 			Name:         "rabbitmq",
 			Image:        "rabbitmq:4.1.3",
@@ -1165,8 +1147,8 @@ func TestUpReusesExistingRunningDependencyContainer(t *testing.T) {
 	}
 	readiness := &recordingReadinessRunner{}
 	runner := docker.NewCLI(docker.Options{Backend: backend, ReadinessRunner: readiness})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:          "rabbitmq",
 			Name:         "rabbitmq",
 			Image:        "rabbitmq:4.1.3",
@@ -1192,12 +1174,12 @@ func TestUpDoesNotReuseDependencyContainerFromAnotherProject(t *testing.T) {
 	shouldSkip(t)
 
 	backend := &recordingBackend{
-		existingContainers: map[string]string{"synaps-dev-postgres": "running"},
+		existingContainers: map[string]string{"analytics-dev-postgres": "running"},
 	}
 	readiness := &recordingReadinessRunner{}
-	runner := docker.NewCLI(docker.Options{Project: "suites", Backend: backend, ReadinessRunner: readiness})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	runner := docker.NewCLI(docker.Options{Project: "storefront", Backend: backend, ReadinessRunner: readiness})
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:          "postgres",
 			Name:         "postgres",
 			Image:        "postgres:16",
@@ -1210,11 +1192,11 @@ func TestUpDoesNotReuseDependencyContainerFromAnotherProject(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{
-		"network suites-dev",
-		"run suites-dev-postgres",
+		"network storefront-dev",
+		"run storefront-dev-postgres",
 	}, backend.calls)
 	require.Len(t, readiness.calls, 1)
-	assert.Equal(t, "suites-dev-postgres", readiness.calls[0].env["DOCKER_CONTAINER_NAME"])
+	assert.Equal(t, "storefront-dev-postgres", readiness.calls[0].env["DOCKER_CONTAINER_NAME"])
 }
 
 func TestUpReportsActualPortForReusedDependencyContainer(t *testing.T) {
@@ -1230,8 +1212,8 @@ func TestUpReportsActualPortForReusedDependencyContainer(t *testing.T) {
 		PortAllocator:   &fixedPortAllocator{port: 49807},
 		ReadinessRunner: readiness,
 	})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:          "mongodb",
 			Name:         "mongodb",
 			Image:        "mongo:7",
@@ -1263,8 +1245,8 @@ func TestUpReportsActualPortForRestartedDependencyContainer(t *testing.T) {
 		Backend:       backend,
 		PortAllocator: &fixedPortAllocator{port: 49807},
 	})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:   "mongodb",
 			Name:  "mongodb",
 			Image: "mongo:7",
@@ -1293,8 +1275,8 @@ func TestUpRecreatesReusedContainerWhenDeclaredPortNotPublished(t *testing.T) {
 		Backend:       backend,
 		PortAllocator: &fixedPortAllocator{port: 49807},
 	})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:   "mongodb",
 			Name:  "mongodb",
 			Image: "mongo:7",
@@ -1324,8 +1306,8 @@ func TestUpRecreatesReusedContainerWhenPinnedHostPortChanged(t *testing.T) {
 		existingContainerPorts: map[string]map[string]string{"rpm-dev-postgres": {"5432/tcp": "49152"}},
 	}
 	runner := docker.NewCLI(docker.Options{Backend: backend})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{
 			Ref:   "postgres",
 			Name:  "postgres",
 			Image: "postgres:16",
@@ -1352,8 +1334,8 @@ func TestUpReturnsScopedDependencyFailureAndCleansStartedContainers(t *testing.T
 		ensureErrs: map[string]error{"rpm-dev-rabbitmq": assert.AnError},
 	}
 	runner := docker.NewCLI(docker.Options{Backend: backend})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{
 			{Ref: "mongodb", Name: "mongodb", Image: "mongo:8.0.23-noble"},
 			{Ref: "postgres", Name: "postgres", Image: "postgis/postgis:17-3.5"},
 			{Ref: "rabbitmq", Name: "rabbitmq", Image: "rabbitmq:4.1.3"},
@@ -1386,8 +1368,8 @@ func TestUpDoesNotRemoveReusedContainerWhenLaterDependencyFails(t *testing.T) {
 		ensureErrs:         map[string]error{"rpm-dev-redis": assert.AnError},
 	}
 	runner := docker.NewCLI(docker.Options{Backend: backend})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{
 			{Ref: "postgres", Name: "postgres", Image: "postgis/postgis:17-3.5"},
 			{Ref: "rabbitmq", Name: "rabbitmq", Image: "rabbitmq:4.1.3"},
 			{Ref: "redis", Name: "redis", Image: "redis:7"},
@@ -1415,8 +1397,8 @@ func TestDownRemovesDependencyContainersAndNetwork(t *testing.T) {
 
 	backend := &recordingBackend{}
 	runner := docker.NewCLI(docker.Options{Backend: backend})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{Ref: "postgres", Name: "postgres", Image: "postgres:16"}},
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{Ref: "postgres", Name: "postgres", Image: "postgres:16"}},
 	}
 
 	err := runner.Down(context.Background(), "local-stack", plan)
@@ -1433,23 +1415,23 @@ func TestDownRemovesOnlyProjectDependencyContainersAndNetwork(t *testing.T) {
 
 	backend := &recordingBackend{
 		existingContainers: map[string]string{
-			"suites-dev-postgres": "running",
-			"synaps-dev-postgres": "running",
+			"storefront-dev-postgres": "running",
+			"analytics-dev-postgres":  "running",
 		},
 	}
-	runner := docker.NewCLI(docker.Options{Project: "suites", Backend: backend})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{Ref: "postgres", Name: "postgres", Image: "postgres:16"}},
+	runner := docker.NewCLI(docker.Options{Project: "storefront", Backend: backend})
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{Ref: "postgres", Name: "postgres", Image: "postgres:16"}},
 	}
 
 	err := runner.Down(context.Background(), "dev", plan)
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{
-		"remove-container suites-dev-postgres",
-		"remove-network suites-dev",
+		"remove-container storefront-dev-postgres",
+		"remove-network storefront-dev",
 	}, backend.calls)
-	assert.Equal(t, map[string]string{"synaps-dev-postgres": "running"}, backend.existingContainers)
+	assert.Equal(t, map[string]string{"analytics-dev-postgres": "running"}, backend.existingContainers)
 }
 
 func TestDownIgnoresMissingDependencyContainersAndNetwork(t *testing.T) {
@@ -1461,8 +1443,8 @@ func TestDownIgnoresMissingDependencyContainersAndNetwork(t *testing.T) {
 		"rpm-local-stack": true,
 	}}
 	runner := docker.NewCLI(docker.Options{Backend: backend})
-	plan := &envstarlark.RuntimePlan{
-		Dependencies: []envstarlark.Dependency{{Ref: "postgres", Name: "postgres", Image: "postgres:16"}},
+	plan := &envruntime.Plan{
+		Dependencies: []envruntime.Dependency{{Ref: "postgres", Name: "postgres", Image: "postgres:16"}},
 	}
 
 	err := runner.Down(context.Background(), "local-stack", plan)
@@ -1572,6 +1554,11 @@ func (b *recordingBackend) FollowContainerLogs(context.Context, string, time.Tim
 	return nil
 }
 
+func (b *recordingBackend) WaitContainer(ctx context.Context, _ string) (int64, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
 // reusedPorts reports the host ports the fake existing container is bound to:
 // the configured bindings when set, otherwise bindings matching the spec.
 func (b *recordingBackend) reusedPorts(spec docker.ContainerSpec) map[string]string {
@@ -1591,6 +1578,10 @@ func (b *recordingBackend) reusedPorts(spec docker.ContainerSpec) map[string]str
 		ports[container] = host
 	}
 	return ports
+}
+
+func (b *recordingBackend) StopContainer(context.Context, string) error {
+	return nil
 }
 
 func (b *recordingBackend) RemoveContainer(ctx context.Context, name string) error {

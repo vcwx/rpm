@@ -219,7 +219,7 @@ func TestValidator_ShouldBuild(t *testing.T) {
 
 			if tt.cachedHash == "MATCH" {
 				v := NewValidator(tmpDir, "/bin/sh", "test", store)
-				shouldBuild, hash, _ := v.ShouldBuild(target)
+				shouldBuild, hash, _ := v.ShouldBuild(target, nil)
 				_ = shouldBuild
 				store.Set(target.ID(), &Entry{InputHash: hash})
 			} else if tt.cachedHash != "" {
@@ -227,7 +227,7 @@ func TestValidator_ShouldBuild(t *testing.T) {
 			}
 
 			v := NewValidator(tmpDir, "/bin/sh", "test", store)
-			shouldBuild, _, err := v.ShouldBuild(target)
+			shouldBuild, _, err := v.ShouldBuild(target, nil)
 
 			if tt.expectHashError {
 				require.Error(t, err)
@@ -277,11 +277,11 @@ func TestValidator_ShouldBuild_ConfigSensitivity(t *testing.T) {
 			baseline := NewValidator(tmpDir, "/bin/sh", "test", store)
 			target := baseTarget()
 
-			_, hash, err := baseline.ShouldBuild(target)
+			_, hash, err := baseline.ShouldBuild(target, nil)
 			require.NoError(t, err)
 			store.Set(target.ID(), &Entry{InputHash: hash})
 
-			shouldBuild, _, err := baseline.ShouldBuild(target)
+			shouldBuild, _, err := baseline.ShouldBuild(target, nil)
 			require.NoError(t, err)
 			require.False(t, shouldBuild, "baseline target must be cached before mutation")
 
@@ -289,7 +289,7 @@ func TestValidator_ShouldBuild_ConfigSensitivity(t *testing.T) {
 			tt.mutate(mutated)
 			changed := NewValidator(tmpDir, tt.shell, tt.toolVersion, store)
 
-			shouldBuild, _, err = changed.ShouldBuild(mutated)
+			shouldBuild, _, err = changed.ShouldBuild(mutated, nil)
 			require.NoError(t, err)
 			assert.True(t, shouldBuild, "changing build configuration must invalidate the cache")
 		})

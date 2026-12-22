@@ -1,10 +1,13 @@
 package spec
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/pkg/errors"
 	rootconfig "github.com/vcwx/rpm/config"
@@ -33,13 +36,12 @@ type Bundle struct {
 
 type Target struct {
 	Ref          string
-	ConfigPath   string
 	Command      string
 	WorkingDir   string
 	ReadinessCmd string
 	Env          []EnvVar
 	ExplicitEnv  []EnvVar
-	OverrideEnv  []EnvVar
+	BaseEnv      []EnvVar
 	DotenvEnv    []EnvVar
 	Reload       bool
 	Watch        Watch
@@ -48,7 +50,6 @@ type Target struct {
 
 type BeforeTarget struct {
 	Ref        string
-	ConfigPath string
 	Command    string
 	WorkingDir string
 	Env        []EnvVar
@@ -73,13 +74,13 @@ type targetOrder struct {
 
 type Dependency struct {
 	Ref          string
-	ConfigPath   string
 	Name         string
 	Image        string
 	Env          []EnvVar
 	Ports        []string
 	Volumes      []string
 	ReadinessCmd string
+	StopTimeout  *time.Duration
 }
 
 type EnvVar struct {
@@ -212,20 +213,20 @@ func Resolve(repo *rootconfig.Config, blueprint *models.EnvironmentBlueprint) (*
 				reload = *bpTarget.Reload
 			}
 		}
+		watchRoots := sortedStrings(repo.WatchPatterns(target))
 		targetSpec := Target{
 			Ref:          target.ID(),
-			ConfigPath:   bundleConfigPath(bundle),
 			Command:      target.Cmd,
 			WorkingDir:   ResolveWorkingDir(repo.RepoRoot(), target),
 			ReadinessCmd: target.Config.ReadinessCmd,
 			Env:          ResolveTargetEnv(repo, bundle, target, blueprint, bpTarget),
 			ExplicitEnv:  env,
-			OverrideEnv:  envVars(bpTarget.Env),
+			BaseEnv:      mergeEnvVars(appendExplicitTargetEnv(nil, repo, bundle, target, blueprint, bpTarget)),
 			DotenvEnv:    dotenvEnv,
 			Reload:       reload,
 			Watch: Watch{
-				Roots:   ResolveWatchRoots(repo.RepoRoot(), bundle, target),
-				Ignore:  sortedStrings(target.Config.Ignore),
+				Roots:   watchRoots,
+				Ignore:  sortedStrings(repo.WatchIgnore(target, watchRoots)),
 				Reload:  reload,
 				Enabled: reload,
 			},
@@ -292,7 +293,6 @@ func resolveBeforeTarget(repo *rootconfig.Config, blueprint *models.EnvironmentB
 	dotenvFiles := ResolveDotenvFiles(repo.RepoRoot(), bundle, target)
 	return BeforeTarget{
 		Ref:        target.ID(),
-		ConfigPath: bundleConfigPath(bundle),
 		Command:    target.Cmd,
 		WorkingDir: ResolveWorkingDir(repo.RepoRoot(), target),
 		Env:        env,
@@ -400,19 +400,6 @@ func resolveGeneratedTargetEnv(repo *rootconfig.Config, bundle *models.Bundle, t
 	return mergeEnvVars(env), mergeEnvVars(dotenv)
 }
 
-func ResolveWatchRoots(repoRoot string, bundle *models.Bundle, target *models.Target) []string {
-	bundleRoot := filepath.Join(repoRoot, bundle.Path)
-	roots := make([]string, 0, len(target.In)+1)
-	if len(target.In) == 0 {
-		roots = append(roots, bundleRoot)
-	} else {
-		for _, input := range target.In {
-			roots = append(roots, filepath.Join(bundleRoot, input))
-		}
-	}
-	return sortedStrings(roots)
-}
-
 func appendExplicitTargetEnv(env []string, repo *rootconfig.Config, bundle *models.Bundle, target *models.Target, blueprint *models.EnvironmentBlueprint, bpTarget models.EnvironmentTarget) []string {
 	env = appendEnvMap(env, repo.Repo().Env.Vars)
 	env = append(env, "REPO_ROOT="+repo.RepoRoot())
@@ -464,27 +451,18 @@ func dependency(dep models.EnvironmentDependency) Dependency {
 	sort.Strings(volumes)
 	return Dependency{
 		Ref:          dep.Name,
-		ConfigPath:   "repo.yml",
 		Name:         dep.Name,
 		Image:        dep.Image,
 		Env:          envVars(dep.Env),
 		Ports:        ports,
 		Volumes:      volumes,
 		ReadinessCmd: dep.ReadinessCmd,
+		StopTimeout:  dep.StopTimeout,
 	}
-}
-
-func bundleConfigPath(bundle *models.Bundle) string {
-	return filepath.ToSlash(filepath.Join(bundle.Path, "rpm.yml"))
 }
 
 func appendEnvMap(env []string, values map[string]string) []string {
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
+	for _, key := range slices.Sorted(maps.Keys(values)) {
 		env = append(env, key+"="+values[key])
 	}
 	return env
@@ -502,14 +480,8 @@ func mergeEnvVars(env []string) []EnvVar {
 }
 
 func envVars(values map[string]string) []EnvVar {
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-
-	result := make([]EnvVar, 0, len(keys))
-	for _, key := range keys {
+	result := make([]EnvVar, 0, len(values))
+	for _, key := range slices.Sorted(maps.Keys(values)) {
 		result = append(result, EnvVar{Name: key, Value: values[key]})
 	}
 	return result

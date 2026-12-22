@@ -73,8 +73,7 @@ func (a *InitAction) Execute(ctx context.Context) (*models.Result, error) {
 	selector := dag.NewSelector(a.graph, a.config.RepoRoot())
 	initTargets := selector.SelectBySuffix("_init")
 
-	subgraph := a.graph.SubgraphFor(getIDs(initTargets))
-	sorted, err := subgraph.TopologicalSort()
+	sorted, err := a.graph.SubgraphFor(getIDs(initTargets)).TopologicalSort()
 	if err != nil {
 		return nil, err
 	}

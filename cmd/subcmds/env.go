@@ -1,14 +1,8 @@
 package subcmds
 
 import (
-	"fmt"
-
 	"github.com/vcwx/rpm/actions"
-	"github.com/vcwx/rpm/config"
 	envcreate "github.com/vcwx/rpm/environments/create"
-	"github.com/vcwx/rpm/environments/generator"
-	"github.com/vcwx/rpm/environments/spec"
-	"github.com/vcwx/rpm/models"
 
 	"github.com/urfave/cli/v2"
 )
@@ -21,7 +15,6 @@ func EnvCmd() *cli.Command {
 			envCreateCmd(),
 			envEditCmd(),
 			envValidateCmd(),
-			envRenderCmd(),
 			envUpCmd(),
 			envDownCmd(),
 			envPruneCmd(),
@@ -207,43 +200,10 @@ func envValidateCmd() *cli.Command {
 	}
 }
 
-func envRenderCmd() *cli.Command {
-	return &cli.Command{
-		Name:                   "render",
-		Usage:                  "Render an environment blueprint",
-		ArgsUsage:              "<blueprint>",
-		UseShortOptionHandling: true,
-		Flags: []cli.Flag{
-			&cli.StringFlag{
-				Name:  "out",
-				Usage: "Write rendered Starlark to `path`",
-			},
-		},
-		Action: func(ctx *cli.Context) error {
-			validator := newCmdValidator(ctx).parseTrailingFlags().requireArgument("blueprint").loadConfig().loadBlueprint()
-			validation := validator.validate()
-			if !validation.ok() {
-				return cli.Exit(ValidationError(validation.errors()).Error(), 1)
-			}
-
-			out := ctx.String("out")
-			if out == "" && len(validator.trailingStrings["out"]) > 0 {
-				out = validator.trailingStrings["out"][len(validator.trailingStrings["out"])-1]
-			}
-			path, err := renderEnvironment(validator.cfg, validator.blueprint, out, renderOptions{})
-			if err != nil {
-				return cli.Exit("error: "+err.Error(), 1)
-			}
-			_, _ = fmt.Fprintln(ctx.App.Writer, path)
-			return nil
-		},
-	}
-}
-
 func envUpCmd() *cli.Command {
 	return &cli.Command{
 		Name:                   "up",
-		Usage:                  "Run an environment blueprint from generated Starlark",
+		Usage:                  "Run an environment blueprint",
 		ArgsUsage:              "<blueprint>",
 		UseShortOptionHandling: true,
 		Flags: []cli.Flag{
@@ -261,7 +221,7 @@ func envUpCmd() *cli.Command {
 			},
 		},
 		Action: func(ctx *cli.Context) error {
-			validator := newCmdValidator(ctx).parseTrailingFlags().requireArgument("blueprint").loadConfig().requireGeneratedEnvironment()
+			validator := newCmdValidator(ctx).parseTrailingFlags().requireArgument("blueprint").loadConfig().loadBlueprint()
 			validation := validator.validate()
 			if !validation.ok() {
 				return cli.Exit(ValidationError(validation.errors()).Error(), 1)
@@ -298,7 +258,7 @@ func envDownCmd() *cli.Command {
 		Usage:     "Stop a running environment blueprint",
 		ArgsUsage: "<blueprint>",
 		Action: func(ctx *cli.Context) error {
-			validator := newCmdValidator(ctx).requireArgument("blueprint").loadConfig().requireGeneratedEnvironment()
+			validator := newCmdValidator(ctx).requireArgument("blueprint").loadConfig().loadBlueprint()
 			validation := validator.validate()
 			if !validation.ok() {
 				return cli.Exit(ValidationError(validation.errors()).Error(), 1)
@@ -316,35 +276,29 @@ func envDownCmd() *cli.Command {
 func envPruneCmd() *cli.Command {
 	return &cli.Command{
 		Name:      "prune",
-		Usage:     "Reset cached runtime resources for an environment blueprint",
+		Usage:     "Remove unnamed volumes left behind by an environment blueprint",
 		ArgsUsage: "<blueprint>",
+		Flags: []cli.Flag{
+			&cli.BoolFlag{
+				Name:  "all",
+				Usage: "Also remove named volumes",
+			},
+		},
 		Action: func(ctx *cli.Context) error {
-			validator := newCmdValidator(ctx).requireArgument("blueprint").loadConfig()
+			validator := newCmdValidator(ctx).parseTrailingFlags().requireArgument("blueprint").loadConfig()
 			validation := validator.validate()
 			if !validation.ok() {
 				return cli.Exit(ValidationError(validation.errors()).Error(), 1)
 			}
 
 			action := actions.NewEnvAction(validator.cfg, ctx.App.Writer, ctx.App.ErrWriter)
-			if err := action.Prune(ctx.Context, actions.EnvPruneOptions{Blueprint: validator.argument}); err != nil {
+			if err := action.Prune(ctx.Context, actions.EnvPruneOptions{
+				Blueprint: validator.argument,
+				All:       ctx.Bool("all") || validator.trailingBools["all"],
+			}); err != nil {
 				return cli.Exit("error: "+err.Error(), 1)
 			}
 			return nil
 		},
 	}
-}
-
-type renderOptions struct {
-	NoReload bool
-}
-
-func renderEnvironment(cfg *config.Config, blueprint *models.EnvironmentBlueprint, out string, opts renderOptions) (string, error) {
-	blueprint = spec.BlueprintWithRuntimeOptions(blueprint, spec.RuntimeOptions{
-		NoReload: opts.NoReload,
-	})
-	resolved, err := spec.Resolve(cfg, blueprint)
-	if err != nil {
-		return "", err
-	}
-	return generator.Write(cfg, resolved, out)
 }

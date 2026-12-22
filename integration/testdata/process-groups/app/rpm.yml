@@ -1,0 +1,4 @@
+name: app
+targets:
+  - name: api_serve
+    cmd: 'sleep 60 & echo $! > child.pid; wait; echo done'

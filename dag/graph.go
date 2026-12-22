@@ -1,7 +1,10 @@
 package dag
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/vcwx/rpm/models"
@@ -24,6 +27,12 @@ func NewGraph() *Graph {
 	}
 }
 
+func (g *Graph) SortedNodes() []*Node {
+	return slices.SortedFunc(maps.Values(g.Nodes), func(left, right *Node) int {
+		return cmp.Compare(left.ID, right.ID)
+	})
+}
+
 func (g *Graph) AddTarget(t *models.Target) {
 	id := t.ID()
 	if _, exists := g.Nodes[id]; !exists {
@@ -37,7 +46,7 @@ func (g *Graph) AddTarget(t *models.Target) {
 }
 
 func (g *Graph) Resolve(bundles map[string]*models.Bundle) error {
-	for _, node := range g.Nodes {
+	for _, node := range g.SortedNodes() {
 		for _, depRef := range node.Target.Deps {
 			depID, err := g.resolveRef(depRef, node.Target.BundleName)
 			if err != nil {
@@ -102,7 +111,7 @@ func (g *Graph) TopologicalSort() ([]*Node, error) {
 		return nil
 	}
 
-	for _, node := range g.Nodes {
+	for _, node := range g.SortedNodes() {
 		if err := visit(node, nil); err != nil {
 			return nil, err
 		}
@@ -112,38 +121,24 @@ func (g *Graph) TopologicalSort() ([]*Node, error) {
 }
 
 func (g *Graph) Ancestors(id string) []*Node {
-	var ancestors []*Node
-	visited := make(map[string]bool)
-
-	var collect func(node *Node)
-	collect = func(node *Node) {
-		for _, dep := range node.Deps {
-			if !visited[dep.ID] {
-				visited[dep.ID] = true
-				ancestors = append(ancestors, dep)
-				collect(dep)
-			}
-		}
-	}
-
-	if node, ok := g.Nodes[id]; ok {
-		collect(node)
-	}
-
-	return ancestors
+	return g.reachable(id, func(node *Node) []*Node { return node.Deps })
 }
 
 func (g *Graph) Descendants(id string) []*Node {
-	var descendants []*Node
+	return g.reachable(id, func(node *Node) []*Node { return node.Dependents })
+}
+
+func (g *Graph) reachable(id string, next func(*Node) []*Node) []*Node {
+	var nodes []*Node
 	visited := make(map[string]bool)
 
 	var collect func(node *Node)
 	collect = func(node *Node) {
-		for _, dep := range node.Dependents {
-			if !visited[dep.ID] {
-				visited[dep.ID] = true
-				descendants = append(descendants, dep)
-				collect(dep)
+		for _, neighbor := range next(node) {
+			if !visited[neighbor.ID] {
+				visited[neighbor.ID] = true
+				nodes = append(nodes, neighbor)
+				collect(neighbor)
 			}
 		}
 	}
@@ -152,47 +147,32 @@ func (g *Graph) Descendants(id string) []*Node {
 		collect(node)
 	}
 
-	return descendants
+	return nodes
 }
 
 func (g *Graph) SubgraphFor(ids []string) *Graph {
-	subgraph := NewGraph()
-	visited := make(map[string]bool)
-
-	var addWithDeps func(node *Node)
-	addWithDeps = func(node *Node) {
-		if visited[node.ID] {
-			return
-		}
-		visited[node.ID] = true
-
-		subgraph.Nodes[node.ID] = &Node{
-			ID:         node.ID,
-			Target:     node.Target,
-			Deps:       make([]*Node, 0),
-			Dependents: make([]*Node, 0),
-		}
-
-		for _, dep := range node.Deps {
-			addWithDeps(dep)
-		}
-	}
-
+	var nodes []*Node
 	for _, id := range ids {
 		if node, ok := g.Nodes[id]; ok {
-			addWithDeps(node)
+			nodes = append(nodes, node)
+			nodes = append(nodes, g.Ancestors(id)...)
 		}
 	}
+	return g.Subgraph(nodes)
+}
 
-	for _, node := range subgraph.Nodes {
-		origNode := g.Nodes[node.ID]
-		for _, dep := range origNode.Deps {
+func (g *Graph) Subgraph(nodes []*Node) *Graph {
+	subgraph := NewGraph()
+	for _, node := range nodes {
+		subgraph.AddTarget(node.Target)
+	}
+	for _, node := range subgraph.SortedNodes() {
+		for _, dep := range g.Nodes[node.ID].Deps {
 			if subNode, ok := subgraph.Nodes[dep.ID]; ok {
 				node.Deps = append(node.Deps, subNode)
 				subNode.Dependents = append(subNode.Dependents, node)
 			}
 		}
 	}
-
 	return subgraph
 }

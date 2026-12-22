@@ -29,7 +29,6 @@ func TestEnvHelpListsSubcommands(t *testing.T) {
 	assert.Contains(t, output, "create")
 	assert.Contains(t, output, "edit")
 	assert.Contains(t, output, "validate")
-	assert.Contains(t, output, "render")
 	assert.Contains(t, output, "up")
 	assert.Contains(t, output, "down")
 	assert.Contains(t, output, "prune")
@@ -59,7 +58,6 @@ func TestEnvCreateNonInteractiveCommand(t *testing.T) {
 	blueprint, err := envconfig.LoadBlueprint(repo, "local-stack")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"go-app:echo-123", "ts-app:web"}, []string{blueprint.Targets[0].Ref, blueprint.Targets[1].Ref})
-	assert.FileExists(t, filepath.Join(repo.RepoRoot(), ".rpm", "envs", "local-stack", "runtime.gen.star"))
 }
 
 func TestEnvEditNonInteractiveCommand(t *testing.T) {
@@ -97,50 +95,7 @@ func TestEnvCreateNonInteractiveRejectsUnknownTargetReloadRef(t *testing.T) {
 	assert.Contains(t, err.Error(), "unknown blueprint target ref")
 }
 
-func TestEnvRenderWritesCachePathAndPrintsPath(t *testing.T) {
-	repo := newCommandTestRepo(t)
-	app := cmd.NewApp()
-	out := new(bytes.Buffer)
-	app.Writer = out
-	require.NoError(t, app.Run([]string{"rpm", "--config", filepath.Join(repo.RepoRoot(), "repo.yml"), "env", "create", "--non-interactive", "local-stack", "--target", "go-app:echo-123"}))
-	out.Reset()
-
-	err := app.Run([]string{"rpm", "--config", filepath.Join(repo.RepoRoot(), "repo.yml"), "env", "render", "local-stack"})
-
-	require.NoError(t, err)
-	expected := filepath.Join(repo.RepoRoot(), ".rpm", "envs", "local-stack", "runtime.gen.star")
-	assert.Equal(t, expected, strings.TrimSpace(out.String()))
-	assert.FileExists(t, expected)
-}
-
-func TestEnvRenderHonorsOutAfterBlueprint(t *testing.T) {
-	repo := newCommandTestRepo(t)
-	app := cmd.NewApp()
-	out := new(bytes.Buffer)
-	app.Writer = out
-	require.NoError(t, app.Run([]string{"rpm", "--config", filepath.Join(repo.RepoRoot(), "repo.yml"), "env", "create", "--non-interactive", "local-stack", "--target", "go-app:echo-123"}))
-	out.Reset()
-	renderedPath := filepath.Join(t.TempDir(), "local-stack.star")
-
-	err := app.Run([]string{"rpm", "--config", filepath.Join(repo.RepoRoot(), "repo.yml"), "env", "render", "local-stack", "--out", renderedPath})
-
-	require.NoError(t, err)
-	assert.Equal(t, renderedPath, strings.TrimSpace(out.String()))
-	assert.FileExists(t, renderedPath)
-}
-
-func TestEnvRenderRejectsOutWithoutValueAfterBlueprint(t *testing.T) {
-	repo := newCommandTestRepo(t)
-	app := cmd.NewApp()
-	defer captureCliExit(t)()
-
-	err := app.Run([]string{"rpm", "--config", filepath.Join(repo.RepoRoot(), "repo.yml"), "env", "render", "local-stack", "--out"})
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "--out requires a value")
-}
-
-func TestEnvUpReadsGeneratedStarlarkOnly(t *testing.T) {
+func TestEnvUpReadsCurrentBlueprint(t *testing.T) {
 	repo := newCommandTestRepo(t)
 	app := cmd.NewApp()
 	out := new(bytes.Buffer)
@@ -149,7 +104,7 @@ func TestEnvUpReadsGeneratedStarlarkOnly(t *testing.T) {
 	configPath := filepath.Join(repo.RepoRoot(), ".rpm", "envs", "local-stack", "config.yml")
 	config, err := os.ReadFile(configPath)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(configPath, append(config, []byte("    - ref: ts-app:web\n")...), 0644))
+	require.NoError(t, os.WriteFile(configPath, bytes.Replace(config, []byte("targets:\n"), []byte("targets:\n    - ref: ts-app:web\n"), 1), 0644))
 	out.Reset()
 
 	err = app.Run([]string{"rpm", "--config", filepath.Join(repo.RepoRoot(), "repo.yml"), "env", "up", "local-stack", "--non-interactive", "--no-deps", "--no-reload"})
@@ -157,10 +112,10 @@ func TestEnvUpReadsGeneratedStarlarkOnly(t *testing.T) {
 	require.NoError(t, err)
 	output := out.String()
 	assert.Contains(t, output, `"ref":"go-app:echo-123"`)
-	assert.NotContains(t, output, `"ref":"ts-app:web"`)
+	assert.Contains(t, output, `"ref":"ts-app:web"`)
 }
 
-func TestEnvUpResolvesCurrentTargetConfigFromGeneratedRefs(t *testing.T) {
+func TestEnvUpResolvesCurrentTargetConfig(t *testing.T) {
 	repo := newCommandTestRepo(t)
 	app := cmd.NewApp()
 	out := new(bytes.Buffer)
@@ -177,24 +132,10 @@ func TestEnvUpResolvesCurrentTargetConfigFromGeneratedRefs(t *testing.T) {
 	assert.Contains(t, out.String(), "from-dotenv")
 }
 
-func TestEnvUpFailsWhenGeneratedStarlarkMissing(t *testing.T) {
-	repo := newCommandTestRepo(t)
-	app := cmd.NewApp()
-	defer captureCliExit(t)()
-	require.NoError(t, app.Run([]string{"rpm", "--config", filepath.Join(repo.RepoRoot(), "repo.yml"), "env", "create", "--non-interactive", "local-stack", "--target", "go-app:echo-123"}))
-	require.NoError(t, os.Remove(filepath.Join(repo.RepoRoot(), ".rpm", "envs", "local-stack", "runtime.gen.star")))
-
-	err := app.Run([]string{"rpm", "--config", filepath.Join(repo.RepoRoot(), "repo.yml"), "env", "up", "local-stack", "--non-interactive", "--no-deps", "--no-reload"})
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "generated Starlark not found")
-	assert.Contains(t, err.Error(), "rpm env render local-stack")
-}
-
 func TestEnvironmentCommandsRequireBlueprint(t *testing.T) {
 	repo := newCommandTestRepo(t)
 	configPath := filepath.Join(repo.RepoRoot(), "repo.yml")
-	tests := []string{"edit", "validate", "render", "up", "down", "prune"}
+	tests := []string{"edit", "validate", "up", "down", "prune"}
 	defer captureCliExit(t)()
 
 	for _, command := range tests {
@@ -217,7 +158,8 @@ func TestEnvironmentCommandsLoadBlueprintDuringValidation(t *testing.T) {
 	}{
 		{name: "edit", args: []string{"edit", "missing", "--non-interactive", "--reload"}},
 		{name: "validate", args: []string{"validate", "missing"}},
-		{name: "render", args: []string{"render", "missing"}},
+		{name: "up", args: []string{"up", "missing", "--non-interactive"}},
+		{name: "down", args: []string{"down", "missing"}},
 	}
 	defer captureCliExit(t)()
 
@@ -240,24 +182,7 @@ func TestEnvironmentCommandsLoadBlueprintDuringValidation(t *testing.T) {
 	}
 }
 
-func TestEnvDownValidatesGeneratedEnvironmentBeforeAction(t *testing.T) {
-	repo := newCommandTestRepo(t)
-	app := cmd.NewApp()
-	out := new(bytes.Buffer)
-	errOut := new(bytes.Buffer)
-	app.Writer = out
-	app.ErrWriter = errOut
-	defer captureCliExit(t)()
-
-	err := app.Run([]string{"rpm", "--config", filepath.Join(repo.RepoRoot(), "repo.yml"), "env", "down", "local-stack"})
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "generated Starlark not found")
-	assert.Empty(t, out.String())
-	assert.Empty(t, errOut.String())
-}
-
-func TestEnvPruneDoesNotRequireGeneratedEnvironment(t *testing.T) {
+func TestEnvPruneDoesNotRequireBlueprintFile(t *testing.T) {
 	repo := newCommandTestRepo(t)
 	app := cmd.NewApp()
 

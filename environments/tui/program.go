@@ -57,6 +57,9 @@ func RunDashboard(ctx context.Context, cfg DashboardConfig) error {
 	zone.NewGlobal()
 	defer zone.Close()
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	output := cfg.Output
 	if output == nil {
 		output = os.Stderr
@@ -88,6 +91,7 @@ func RunDashboard(ctx context.Context, cfg DashboardConfig) error {
 	}()
 
 	_, uiErr := program.Run()
+	cancel()
 	if err := <-runErr; err != nil {
 		return err
 	}

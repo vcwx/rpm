@@ -23,7 +23,8 @@ type BuildAction struct {
 	parallel  int
 	force     bool
 	rebuilt   map[string]bool
-	rebuiltMu sync.RWMutex
+	hashes    map[string]string
+	mu        sync.RWMutex
 }
 
 func NewBuildAction(cfg *config.Config, graph *dag.Graph, store *builds.Store, log logger.Logger, parallel int, force bool) *BuildAction {
@@ -36,6 +37,7 @@ func NewBuildAction(cfg *config.Config, graph *dag.Graph, store *builds.Store, l
 		parallel:  parallel,
 		force:     force,
 		rebuilt:   make(map[string]bool),
+		hashes:    make(map[string]string),
 	}
 }
 
@@ -43,9 +45,7 @@ func (a *BuildAction) Execute(ctx context.Context, targetIDs []string) (*models.
 	start := time.Now()
 	result := &models.Result{}
 
-	subgraph := a.graph.SubgraphFor(targetIDs)
-
-	sorted, err := subgraph.TopologicalSort()
+	sorted, err := a.graph.SubgraphFor(targetIDs).TopologicalSort()
 	if err != nil {
 		return nil, err
 	}
@@ -74,8 +74,8 @@ func (a *BuildAction) Execute(ctx context.Context, targetIDs []string) (*models.
 }
 
 func (a *BuildAction) wasRebuilt(id string) bool {
-	a.rebuiltMu.RLock()
-	defer a.rebuiltMu.RUnlock()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
 	return a.rebuilt[id]
 }
 
@@ -85,22 +85,24 @@ func (a *BuildAction) buildTarget(ctx context.Context, node *dag.Node) error {
 
 	targetLog.Debug("checking cache", logger.String("input_hash_in_progress", "calculating"))
 
-	shouldBuild, inputHash, err := a.validator.ShouldBuild(target)
+	env := exec.ConfiguredEnv(a.config.RepoRoot(), a.config.Repo(), a.config.Bundles()[target.BundleName], target)
+	shouldBuild, inputHash, err := a.validator.ShouldBuild(target, env, a.dependencyHashes(node)...)
 	if err != nil {
 		targetLog.Warn("cache check failed", logger.Err(err))
 		shouldBuild = true
 	}
+	a.recordHash(target.ID(), inputHash)
 
 	if !shouldBuild {
-		a.rebuiltMu.RLock()
-		for _, depID := range target.Deps {
-			if a.rebuilt[depID] {
+		a.mu.RLock()
+		for _, dep := range node.Deps {
+			if a.rebuilt[dep.ID] {
 				shouldBuild = true
-				targetLog.Debug("dependency was rebuilt", logger.String("dep", depID))
+				targetLog.Debug("dependency was rebuilt", logger.String("dep", dep.ID))
 				break
 			}
 		}
-		a.rebuiltMu.RUnlock()
+		a.mu.RUnlock()
 	}
 
 	targetLog.Debug("cache check complete",
@@ -111,6 +113,10 @@ func (a *BuildAction) buildTarget(ctx context.Context, node *dag.Node) error {
 	if !shouldBuild && !a.force {
 		targetLog.Info("skipped (cached)")
 		return nil
+	}
+
+	if a.store.Delete(target.ID()) {
+		a.saveStore(targetLog)
 	}
 
 	targetLog.Info("building...")
@@ -125,9 +131,9 @@ func (a *BuildAction) buildTarget(ctx context.Context, node *dag.Node) error {
 
 	duration := time.Since(buildStart)
 
-	a.rebuiltMu.Lock()
+	a.mu.Lock()
 	a.rebuilt[target.ID()] = true
-	a.rebuiltMu.Unlock()
+	a.mu.Unlock()
 
 	a.store.Set(target.ID(), &builds.Entry{
 		InputHash:  inputHash,
@@ -135,19 +141,37 @@ func (a *BuildAction) buildTarget(ctx context.Context, node *dag.Node) error {
 		DurationMs: duration.Milliseconds(),
 	})
 
-	if err = a.store.Save(); err != nil {
-		targetLog.Warn("failed to save cache", logger.Err(err))
-	}
+	a.saveStore(targetLog)
 
 	targetLog.Info("completed", logger.Duration("duration", duration))
 
 	return nil
 }
 
-func (a *BuildAction) DryRun(targetIDs []string) {
-	subgraph := a.graph.SubgraphFor(targetIDs)
+func (a *BuildAction) saveStore(log logger.Logger) {
+	if err := a.store.Save(); err != nil {
+		log.Warn("failed to save cache", logger.Err(err))
+	}
+}
 
-	sorted, err := subgraph.TopologicalSort()
+func (a *BuildAction) recordHash(id string, hash string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.hashes[id] = hash
+}
+
+func (a *BuildAction) dependencyHashes(node *dag.Node) []string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	hashes := make([]string, 0, len(node.Deps))
+	for _, dep := range node.Deps {
+		hashes = append(hashes, dep.ID+"="+a.hashes[dep.ID])
+	}
+	return hashes
+}
+
+func (a *BuildAction) DryRun(targetIDs []string) {
+	sorted, err := a.graph.SubgraphFor(targetIDs).TopologicalSort()
 	if err != nil {
 		a.log.Error("failed to sort targets", logger.Err(err))
 		return

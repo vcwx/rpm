@@ -2,20 +2,22 @@ package actions
 
 import (
 	"context"
+	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
+	"github.com/vcwx/rpm/cache/hashing"
 	"github.com/vcwx/rpm/config"
 	"github.com/vcwx/rpm/dag"
 	rpmexec "github.com/vcwx/rpm/exec"
+	"github.com/vcwx/rpm/glob"
 	"github.com/vcwx/rpm/logger"
 	"github.com/vcwx/rpm/models"
+	"github.com/vcwx/rpm/reload"
 	"github.com/vcwx/rpm/watcher"
 )
 
@@ -25,7 +27,7 @@ type DevAction struct {
 	log    logger.Logger
 }
 
-type buildRunner func(ctx context.Context, bundleName string, targetIDs []string) error
+type buildRunner func(ctx context.Context, targetIDs []string) error
 
 type buildStatus int
 
@@ -35,21 +37,32 @@ const (
 	buildStatusShared
 )
 
-type buildResult struct {
-	done chan struct{}
-	err  error
+type fileVersion struct {
+	size     int64
+	modified int64
+	hash     string
 }
 
-type recentBuild struct {
-	at  time.Time
-	err error
+type buildInputs struct {
+	repoRoot string
+	patterns []string
+	outputs  []string
+	ignored  [][]string
+}
+
+type bundleBuild struct {
+	mu         sync.Mutex
+	inputs     buildInputs
+	changedAt  time.Time
+	finishedAt time.Time
+	files      map[string]fileVersion
+	err        error
 }
 
 type bundleBuildCoordinator struct {
 	targetsByBundle map[string][]string
 	run             buildRunner
-	inflight        map[string]*buildResult
-	recent          map[string]*recentBuild
+	builds          map[string]*bundleBuild
 	window          time.Duration
 	mu              sync.Mutex
 }
@@ -77,40 +90,31 @@ func (a *DevAction) Execute(ctx context.Context, targetIDs []string) (*models.Re
 		targetNodes = append(targetNodes, node)
 	}
 
-	if err := a.runDependencies(devCtx, targetIDs); err != nil {
+	if err := a.runBuilds(devCtx, targetIDs); err != nil {
 		return nil, err
 	}
 
-	coordinator := newBundleBuildCoordinator(buildTargetsByBundle(a.graph, targetIDs), a.runBundleBuildTargets)
+	coordinator := newBundleBuildCoordinator(buildTargetsByBundle(a.graph, targetIDs), a.runBuilds)
+	coordinator.builds = a.bundleBuilds(targetNodes, coordinator.targetsByBundle)
 
 	var wg sync.WaitGroup
-	errCh := make(chan error, len(targetNodes))
+	failures := make(chan models.FailedTarget, len(targetNodes))
 
 	for _, node := range targetNodes {
-		wg.Add(1)
-		go func(n *dag.Node) {
-			defer wg.Done()
-			if err := a.runDevTarget(devCtx, n, coordinator); err != nil {
-				errCh <- err
+		wg.Go(func() {
+			err := a.runDevTarget(devCtx, node, coordinator)
+			if err == nil || devCtx.Err() != nil {
+				return
 			}
-		}(node)
+			a.log.WithPrefix(node.ID).Error("failed", logger.Err(err))
+			failures <- models.FailedTarget{ID: node.ID, Error: err}
+			cancel()
+		})
 	}
-
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-ctx.Done():
-		cancel()
-		<-done
-	case err := <-errCh:
-		result.Failed = append(result.Failed, models.FailedTarget{Error: err})
-		cancel()
-		<-done
-	case <-done:
+	wg.Wait()
+	close(failures)
+	for failure := range failures {
+		result.Failed = append(result.Failed, failure)
 	}
 
 	result.Duration = time.Since(start)
@@ -120,129 +124,107 @@ func (a *DevAction) Execute(ctx context.Context, targetIDs []string) (*models.Re
 func (a *DevAction) runDevTarget(ctx context.Context, node *dag.Node, coordinator *bundleBuildCoordinator) error {
 	target := node.Target
 	targetLog := a.log.WithPrefix(target.ID())
-
-	bundle := a.config.Bundles()[target.BundleName]
-	env := rpmexec.ComposeEnv(a.config.RepoRoot(), a.config.Repo(), bundle, target)
-	workDir := rpmexec.ResolveWorkDir(a.config.RepoRoot(), target)
+	options := func() *rpmexec.ShellOptions {
+		return shellOptions(a.config, target, targetLog.Output(os.Stdout), targetLog.Output(os.Stderr))
+	}
 
 	if !target.Config.Reload {
 		targetLog.Info("starting (reload disabled)...")
-		return rpmexec.RunCommand(ctx, target.Cmd, &rpmexec.ShellOptions{
-			WorkDir: workDir,
-			Env:     env,
-			Shell:   a.config.Repo().Shell,
-			Stdout:  targetLog.Output(os.Stdout),
-			Stderr:  targetLog.Output(os.Stderr),
-		})
+		return rpmexec.RunCommand(ctx, target.Cmd, options())
 	}
 
-	bundleRoot := filepath.Join(a.config.RepoRoot(), target.BundlePath)
-	w, err := watcher.NewWatcher([]string{bundleRoot}, target.Config.Ignore)
-	if err != nil {
-		return err
-	}
-	var cmd *exec.Cmd
-	var cmdDone chan struct{}
-	var cmdMu sync.Mutex
-	var callbackWG sync.WaitGroup
-	var callbackMu sync.Mutex
-	stopping := false
+	var process *rpmexec.Process
+	var stopRunning context.CancelFunc
 
-	stopCmd := func() {
-		if cmd == nil || cmd.Process == nil {
-			return
-		}
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-		time.Sleep(100 * time.Millisecond)
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if cmdDone != nil {
-			<-cmdDone
+	stop := func(stopCtx context.Context) {
+		if process != nil {
+			stopRunning()
+			process.Stop(stopCtx)
 		}
 	}
 
-	startCmd := func() {
-		cmdMu.Lock()
-		defer cmdMu.Unlock()
+	start := func() error {
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
-
-		stopCmd()
-		if ctx.Err() != nil {
-			return
-		}
-
 		targetLog.Info("starting...")
-		shellParts := strings.Fields(a.config.Repo().Shell)
-		shellArgs := append(shellParts[1:], "-c", target.Cmd)
-		cmd = exec.Command(shellParts[0], shellArgs...)
-		cmd.Dir = workDir
-		cmd.Env = env
-		cmd.Stdout = targetLog.Output(os.Stdout)
-		cmd.Stderr = targetLog.Output(os.Stderr)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-		if startErr := cmd.Start(); startErr != nil {
-			targetLog.Error("failed to start", logger.Err(startErr))
-			return
+		started, err := rpmexec.StartProcess(ctx, target.Cmd, options())
+		if err != nil {
+			targetLog.Error("failed to start", logger.Err(err))
+			return err
 		}
-
-		cmdDone = make(chan struct{})
-		go func(running *exec.Cmd, done chan struct{}) {
-			_ = running.Wait()
-			close(done)
-		}(cmd, cmdDone)
+		process = started
+		var running context.Context
+		running, stopRunning = context.WithCancel(ctx)
+		go reportExit(running, started, targetLog)
+		return nil
 	}
 
-	w.OnChange(func(path string) {
-		callbackMu.Lock()
-		if stopping || ctx.Err() != nil {
-			callbackMu.Unlock()
-			return
+	server := func(change reload.Change) reload.Server {
+		event := "file changed, restarting..."
+		return reload.Server{
+			Ref: change.Ref,
+			Build: func() (time.Time, error) {
+				coordinator.recordChange(target.BundleName, change.Received)
+				status, err := coordinator.Build(ctx, target.BundleName)
+				if ctx.Err() != nil {
+					return time.Time{}, ctx.Err()
+				}
+				if err != nil {
+					targetLog.Error("build failed, not restarting", logger.Err(err))
+				}
+				if status == buildStatusRan {
+					event = "file changed, rebuilding..."
+				}
+				return coordinator.builtAt(target.BundleName), err
+			},
+			Stop: func(stopCtx context.Context) {
+				targetLog.Info(event, logger.String("path", change.Path))
+				targetLog.Info("restarting...")
+				stop(stopCtx)
+			},
+			Start: start,
 		}
-		callbackWG.Add(1)
-		callbackMu.Unlock()
-		defer callbackWG.Done()
+	}
 
-		status, buildErr := coordinator.Build(ctx, target.BundleName)
-		if ctx.Err() != nil {
-			return
-		}
-		if buildErr != nil {
-			targetLog.Error("build failed, not restarting", logger.Err(buildErr))
-			return
-		}
+	_ = start()
 
-		switch status {
-		case buildStatusRan:
-			targetLog.Info("file changed, rebuilding...", logger.String("path", path))
-		case buildStatusNoop:
-			targetLog.Info("file changed, restarting...", logger.String("path", path))
-		}
-
-		targetLog.Info("restarting...")
-		startCmd()
-	})
-
-	startCmd()
-
+	servers := reload.NewServers(*a.config.Repo().Stop.Reload)
 	go func() {
-		_ = w.Start(ctx)
+		watched := []reload.Target{a.watched(target, coordinator.inputs(target.BundleName))}
+		err := reload.Watch(ctx, watched, watcher.DefaultDebounce, func(change reload.Change) {
+			_ = servers.Reload(ctx, server(change), change.Received)
+		})
+		if err != nil {
+			targetLog.Error("stopped watching for changes", logger.Err(err))
+		}
 	}()
 
 	<-ctx.Done()
-
-	callbackMu.Lock()
-	stopping = true
-	callbackMu.Unlock()
-	w.Stop()
-	callbackWG.Wait()
-
-	cmdMu.Lock()
-	stopCmd()
-	cmdMu.Unlock()
-
+	servers.Close()
+	stop(context.WithoutCancel(ctx))
 	return nil
+}
+
+func (a *DevAction) watched(target *models.Target, builds buildInputs) reload.Target {
+	patterns := slices.Concat(a.config.WatchPatterns(target), builds.patterns)
+	return reload.Target{
+		Ref:      target.ID(),
+		Patterns: patterns,
+		Ignore:   slices.Concat(a.config.WatchIgnore(target, patterns), builds.outputs),
+	}
+}
+
+func reportExit(running context.Context, process *rpmexec.Process, log logger.Logger) {
+	err := process.WaitExit()
+	if running.Err() != nil {
+		return
+	}
+	if err != nil {
+		log.Error("exited, waiting for changes...", logger.Err(err))
+		return
+	}
+	log.Info("exited, waiting for changes...")
 }
 
 func (a *DevAction) DryRun(targetIDs []string) {
@@ -257,9 +239,8 @@ func (a *DevAction) DryRun(targetIDs []string) {
 	}
 }
 
-func (a *DevAction) runDependencies(ctx context.Context, targetIDs []string) error {
-	subgraph := a.graph.SubgraphFor(targetIDs)
-	sorted, err := subgraph.TopologicalSort()
+func (a *DevAction) runBuilds(ctx context.Context, targetIDs []string) error {
+	sorted, err := a.graph.SubgraphFor(targetIDs).TopologicalSort()
 	if err != nil {
 		return err
 	}
@@ -277,40 +258,10 @@ func (a *DevAction) runDependencies(ctx context.Context, targetIDs []string) err
 			targetLog.Info("running dependency...")
 		}
 
-		runErr := runTargetCommand(ctx, a.config, target, targetLog.Writer())
-
-		if runErr != nil {
-			return runErr
-		}
-	}
-
-	return nil
-}
-
-func (a *DevAction) runBundleBuildTargets(ctx context.Context, _ string, targetIDs []string) error {
-	if len(targetIDs) == 0 {
-		return nil
-	}
-
-	subgraph := a.graph.SubgraphFor(targetIDs)
-	sorted, err := subgraph.TopologicalSort()
-	if err != nil {
-		return err
-	}
-
-	for _, node := range sorted {
-		target := node.Target
-		buildLog := a.log.WithPrefix(target.ID())
-		if strings.HasSuffix(target.Name, "_build") {
-			buildLog.Info("building...")
-		} else {
-			buildLog.Info("running dependency...")
-		}
-
-		err = runTargetCommand(ctx, a.config, target, buildLog.Writer())
-
-		if err != nil {
-			buildLog.Error("build failed", logger.Err(err))
+		if err = runTargetCommand(ctx, a.config, target, targetLog.Writer()); err != nil {
+			if ctx.Err() == nil {
+				targetLog.Error("build failed", logger.Err(err))
+			}
 			return err
 		}
 	}
@@ -319,101 +270,136 @@ func (a *DevAction) runBundleBuildTargets(ctx context.Context, _ string, targetI
 }
 
 func buildTargetsByBundle(graph *dag.Graph, targetIDs []string) map[string][]string {
-	selectedBundles := make(map[string]struct{}, len(targetIDs))
+	selected := make(map[string]bool, len(targetIDs))
 	for _, id := range targetIDs {
-		node, ok := graph.Nodes[id]
-		if !ok {
-			continue
-		}
-		selectedBundles[node.Target.BundleName] = struct{}{}
+		selected[graph.Nodes[id].Target.BundleName] = true
 	}
 
 	targetsByBundle := make(map[string][]string)
-
-	for _, node := range graph.Nodes {
-		if !strings.HasSuffix(node.Target.Name, "_build") {
-			continue
+	for _, node := range graph.SortedNodes() {
+		bundle := node.Target.BundleName
+		if selected[bundle] && strings.HasSuffix(node.Target.Name, "_build") {
+			targetsByBundle[bundle] = append(targetsByBundle[bundle], node.ID)
 		}
-
-		if _, ok := selectedBundles[node.Target.BundleName]; !ok {
-			continue
-		}
-
-		targetsByBundle[node.Target.BundleName] = append(targetsByBundle[node.Target.BundleName], node.ID)
 	}
-
-	for bundle, ids := range targetsByBundle {
-		sort.Strings(ids)
-		targetsByBundle[bundle] = dedupeSorted(ids)
-	}
-
 	return targetsByBundle
 }
 
-func dedupeSorted(values []string) []string {
-	if len(values) == 0 {
-		return values
+func (a *DevAction) bundleBuilds(devNodes []*dag.Node, buildTargets map[string][]string) map[string]*bundleBuild {
+	repoRoot := a.config.RepoRoot()
+	builds := make(map[string]*bundleBuild, len(buildTargets))
+	for bundle, targetIDs := range buildTargets {
+		inputs := buildInputs{repoRoot: repoRoot}
+		for _, node := range a.graph.SubgraphFor(targetIDs).Nodes {
+			targetRoot := filepath.Join(repoRoot, node.Target.BundlePath)
+			inputs.patterns = append(inputs.patterns, a.config.WatchPatterns(node.Target)...)
+			inputs.outputs = append(inputs.outputs, glob.ResolveOutputs(repoRoot, targetRoot, node.Target.Out)...)
+		}
+		for _, node := range devNodes {
+			if node.Target.BundleName == bundle && node.Target.Config.Reload {
+				inputs.ignored = append(inputs.ignored, a.config.WatchIgnore(node.Target, inputs.patterns))
+			}
+		}
+		builds[bundle] = &bundleBuild{inputs: inputs}
 	}
+	return builds
+}
 
-	result := values[:1]
-	last := values[0]
-	for i := 1; i < len(values); i++ {
-		if values[i] == last {
+func (i buildInputs) scan(previous map[string]fileVersion) map[string]fileVersion {
+	versions := make(map[string]fileVersion)
+	for _, pattern := range i.patterns {
+		files, err := glob.ExpandInput(pattern, nil)
+		if err != nil {
 			continue
 		}
-		last = values[i]
-		result = append(result, values[i])
+		for _, file := range files {
+			if _, scanned := versions[file]; scanned || i.excludes(file) {
+				continue
+			}
+			if info, err := os.Stat(file); err == nil && info.Mode().IsRegular() {
+				version := fileVersion{size: info.Size(), modified: info.ModTime().UnixNano(), hash: previous[file].hash}
+				if version != previous[file] {
+					version.hash, _ = hashing.HashFile(file)
+				}
+				versions[file] = version
+			}
+		}
 	}
-	return result
+	return versions
+}
+
+func (i buildInputs) excludes(file string) bool {
+	folders := strings.Split(strings.TrimPrefix(filepath.Dir(file), i.repoRoot), string(filepath.Separator))
+	return slices.ContainsFunc(folders, glob.SkipsDir) ||
+		slices.ContainsFunc(i.outputs, func(output string) bool { return glob.MatchTree(output, file) }) ||
+		!slices.ContainsFunc(i.ignored, func(ignored []string) bool { return !glob.MatchIgnored(ignored, file) })
+}
+
+func sameContent(before, after fileVersion) bool {
+	return before.hash == after.hash
 }
 
 func newBundleBuildCoordinator(targetsByBundle map[string][]string, run buildRunner) *bundleBuildCoordinator {
 	return &bundleBuildCoordinator{
 		targetsByBundle: targetsByBundle,
 		run:             run,
-		inflight:        make(map[string]*buildResult),
-		recent:          make(map[string]*recentBuild),
+		builds:          make(map[string]*bundleBuild),
 		window:          200 * time.Millisecond,
 	}
 }
 
 func (c *bundleBuildCoordinator) Build(ctx context.Context, bundleName string) (buildStatus, error) {
-	now := time.Now()
-	c.mu.Lock()
-	if inFlight, ok := c.inflight[bundleName]; ok {
-		c.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return buildStatusShared, ctx.Err()
-		case <-inFlight.done:
-			return buildStatusShared, inFlight.err
-		}
+	build := c.bundleBuild(bundleName)
+	build.mu.Lock()
+	defer build.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return buildStatusShared, err
 	}
 
-	if last, ok := c.recent[bundleName]; ok && now.Sub(last.at) <= c.window {
-		c.mu.Unlock()
-		return buildStatusShared, last.err
+	files := build.inputs.scan(build.files)
+	noticedDuringBuild := !build.finishedAt.IsZero() && build.changedAt.Sub(build.finishedAt) <= c.window
+	if noticedDuringBuild && maps.EqualFunc(build.files, files, sameContent) {
+		return buildStatusShared, build.err
 	}
-
-	targetIDs := append([]string(nil), c.targetsByBundle[bundleName]...)
-
-	current := &buildResult{done: make(chan struct{})}
-	c.inflight[bundleName] = current
-	c.mu.Unlock()
 
 	status := buildStatusNoop
-	var err error
-	if len(targetIDs) > 0 {
-		err = c.run(ctx, bundleName, targetIDs)
+	build.files, build.err = files, nil
+	if targetIDs := c.targetsByBundle[bundleName]; len(targetIDs) > 0 {
+		build.err = c.run(ctx, targetIDs)
 		status = buildStatusRan
 	}
+	build.finishedAt = time.Now()
+	return status, build.err
+}
 
+func (c *bundleBuildCoordinator) recordChange(bundleName string, received time.Time) {
+	build := c.bundleBuild(bundleName)
+	build.mu.Lock()
+	defer build.mu.Unlock()
+	if received.After(build.changedAt) {
+		build.changedAt = received
+	}
+}
+
+func (c *bundleBuildCoordinator) inputs(bundleName string) buildInputs {
+	return c.bundleBuild(bundleName).inputs
+}
+
+func (c *bundleBuildCoordinator) builtAt(bundleName string) time.Time {
+	if len(c.targetsByBundle[bundleName]) == 0 {
+		return time.Time{}
+	}
+	build := c.bundleBuild(bundleName)
+	build.mu.Lock()
+	defer build.mu.Unlock()
+	return build.finishedAt
+}
+
+func (c *bundleBuildCoordinator) bundleBuild(bundleName string) *bundleBuild {
 	c.mu.Lock()
-	current.err = err
-	c.recent[bundleName] = &recentBuild{at: time.Now(), err: err}
-	close(current.done)
-	delete(c.inflight, bundleName)
-	c.mu.Unlock()
-
-	return status, err
+	defer c.mu.Unlock()
+	if c.builds[bundleName] == nil {
+		c.builds[bundleName] = &bundleBuild{}
+	}
+	return c.builds[bundleName]
 }

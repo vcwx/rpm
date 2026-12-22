@@ -33,7 +33,7 @@ func TestIntegration_PersistentCommandLogging(t *testing.T) {
 	t.Run("disabled dev preserves raw output", func(t *testing.T) {
 		repoRoot := newLoggingRepo(t, "")
 		binary := buildRpmBinary(t)
-		command := exec.Command(binary, "--config", filepath.Join(repoRoot, "repo.yml"), "dev", "app:app_serve")
+		command := exec.Command(binary, "--config", filepath.Join(repoRoot, "repo.yml"), "dev", "app:app")
 		output, err := command.CombinedOutput()
 		require.NoError(t, err, string(output))
 		lines := strings.Split(strings.TrimSpace(string(output)), "\n")
@@ -83,7 +83,7 @@ func TestIntegration_PersistentEnvironmentLogging(t *testing.T) {
 	t.Parallel()
 
 	repoRoot := newLoggingRepo(t, "env.yml")
-	writeLoggingRuntime(t, repoRoot)
+	writeLoggingBlueprint(t, repoRoot)
 	visible := runLoggingCommand(t, repoRoot, "env", "up", "local", "--non-interactive", "--no-deps", "--no-reload")
 	path := oneLogFile(t, filepath.Join(repoRoot, "records", "env", "local"))
 	fileEvents := readEnvironmentEvents(t, readFile(t, path))
@@ -119,7 +119,7 @@ func TestIntegration_DisabledEnvironmentLoggingPreservesSchema(t *testing.T) {
 	t.Parallel()
 
 	repoRoot := newLoggingRepo(t, "")
-	writeLoggingRuntime(t, repoRoot)
+	writeLoggingBlueprint(t, repoRoot)
 	visible := runLoggingCommand(t, repoRoot, "env", "up", "local", "--non-interactive", "--no-deps", "--no-reload")
 	for _, line := range strings.Split(strings.TrimSpace(visible), "\n") {
 		var event map[string]any
@@ -144,15 +144,22 @@ func newLoggingRepo(t *testing.T, fragment string) string {
 	return repoRoot
 }
 
-func writeLoggingRuntime(t *testing.T, repoRoot string) {
+func writeLoggingBlueprint(t *testing.T, repoRoot string) {
 	t.Helper()
-	runtimeDir := filepath.Join(repoRoot, ".rpm", "envs", "local")
-	require.NoError(t, os.MkdirAll(runtimeDir, 0755))
-	require.NoError(t, os.WriteFile(filepath.Join(runtimeDir, "runtime.gen.star"), []byte(`rpm_environment(name = "local", live_reload = {"enabled": False, "debounce": "100ms"}, variables = {})
-rpm_dependency(ref = "database", config = "repo.yml")
-rpm_before_target(ref = "app:before_task", config = "app/rpm.yml")
-rpm_target(ref = "app:main_serve", config = "app/rpm.yml", env = {}, reload = False)
-rpm_run(order = ["database", "app:before_task", "app:dep_task", "app:main_serve"])
+	envDir := filepath.Join(repoRoot, ".rpm", "envs", "local")
+	require.NoError(t, os.MkdirAll(envDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(envDir, "config.yml"), []byte(`version: 1
+name: local
+live_reload:
+  enabled: false
+before:
+  - app:before_task
+targets:
+  - ref: app:main_serve
+dependencies:
+  enabled: true
+  include:
+    - database
 `), 0644))
 }
 

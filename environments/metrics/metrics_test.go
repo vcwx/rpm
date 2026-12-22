@@ -40,8 +40,8 @@ func TestSamplerComputesCPUPercentFromDeltas(t *testing.T) {
 	cpuSeconds := 0.0
 	sampler := &processSampler{
 		registry: registry,
-		usage: func(context.Context, int32) (uint64, float64, bool) {
-			return 200 * 1024 * 1024, cpuSeconds, true
+		usage: func(context.Context, []int32) map[int32]processUsage {
+			return map[int32]processUsage{100: {memBytes: 200 * 1024 * 1024, cpuSeconds: cpuSeconds}}
 		},
 		now:     func() time.Time { return wall },
 		prevCPU: make(map[string]float64),
@@ -75,8 +75,8 @@ func TestSamplerNormalizesCPUByCoreCount(t *testing.T) {
 	cpuSeconds := 0.0
 	sampler := &processSampler{
 		registry: registry,
-		usage: func(context.Context, int32) (uint64, float64, bool) {
-			return 1024, cpuSeconds, true
+		usage: func(context.Context, []int32) map[int32]processUsage {
+			return map[int32]processUsage{100: {memBytes: 1024, cpuSeconds: cpuSeconds}}
 		},
 		now:     func() time.Time { return wall },
 		cores:   4,
@@ -101,8 +101,8 @@ func TestSamplerResetsCPUOnPIDChange(t *testing.T) {
 	used := map[int32]float64{100: 0, 200: 0}
 	sampler := &processSampler{
 		registry: registry,
-		usage: func(_ context.Context, pid int32) (uint64, float64, bool) {
-			return 1024, used[pid], true
+		usage: func(context.Context, []int32) map[int32]processUsage {
+			return map[int32]processUsage{100: {memBytes: 1024, cpuSeconds: used[100]}, 200: {memBytes: 1024, cpuSeconds: used[200]}}
 		},
 		now:     func() time.Time { return wall },
 		prevCPU: make(map[string]float64),

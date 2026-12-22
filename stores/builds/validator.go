@@ -7,8 +7,8 @@ import (
 	"strings"
 
 	"github.com/vcwx/rpm/cache/hashing"
+	"github.com/vcwx/rpm/glob"
 	"github.com/vcwx/rpm/models"
-	"github.com/vcwx/rpm/pathsafe"
 )
 
 type Validator struct {
@@ -27,15 +27,15 @@ func NewValidator(repoRoot, shell, toolVersion string, store *Store) *Validator 
 	}
 }
 
-func (v *Validator) ShouldBuild(target *models.Target) (bool, string, error) {
+func (v *Validator) ShouldBuild(target *models.Target, env map[string]string, dependencyHashes ...string) (bool, string, error) {
 	bundleRoot := filepath.Join(v.repoRoot, target.BundlePath)
 
-	filesHash, err := hashing.HashInputs(v.repoRoot, bundleRoot, target.In)
+	filesHash, err := hashing.HashInputs(v.repoRoot, bundleRoot, target.In, target.Out...)
 	if err != nil {
 		return true, filesHash, err
 	}
 
-	currentHash := v.compositeHash(target, filesHash)
+	currentHash := v.compositeHash(target, env, dependencyHashes, filesHash)
 
 	entry, ok := v.store.Get(target.ID())
 	if !ok {
@@ -53,15 +53,17 @@ func (v *Validator) ShouldBuild(target *models.Target) (bool, string, error) {
 	return false, currentHash, nil
 }
 
-func (v *Validator) compositeHash(target *models.Target, filesHash string) string {
+func (v *Validator) compositeHash(target *models.Target, env map[string]string, dependencyHashes []string, filesHash string) string {
 	return hashing.CombineHash(
 		filesHash,
 		target.Cmd,
 		v.shell,
 		v.toolVersion,
 		target.Config.WorkingDir,
+		joinSortedEnv(env),
 		joinSortedEnv(target.Env),
 		joinSorted(target.Deps),
+		joinSorted(dependencyHashes),
 		joinSorted(target.Out),
 	)
 }
@@ -87,21 +89,21 @@ func (v *Validator) outputsExist(target *models.Target) bool {
 	}
 
 	for _, out := range target.Out {
-		path := v.resolveOutputPath(out, target.BundlePath)
+		pattern := v.resolveOutputPath(out, target.BundlePath)
 
-		if !pathsafe.Contains(v.repoRoot, path) {
+		if !glob.Contained(v.repoRoot, pattern) {
 			return false
 		}
 
-		if strings.Contains(path, "*") {
-			matches, err := hashing.ExpandGlob(path)
+		if strings.Contains(out, "*") {
+			matches, err := glob.Expand(pattern)
 			if err != nil || len(matches) == 0 {
 				return false
 			}
 			continue
 		}
 
-		if _, err := os.Stat(path); os.IsNotExist(err) {
+		if _, err := os.Stat(glob.Unescape(pattern)); os.IsNotExist(err) {
 			return false
 		}
 	}
@@ -110,11 +112,5 @@ func (v *Validator) outputsExist(target *models.Target) bool {
 }
 
 func (v *Validator) resolveOutputPath(out, bundlePath string) string {
-	if strings.HasPrefix(out, "//") {
-		return filepath.Join(v.repoRoot, out[2:])
-	}
-	if strings.HasPrefix(out, "./") {
-		return filepath.Join(v.repoRoot, bundlePath, out[2:])
-	}
-	return filepath.Join(v.repoRoot, bundlePath, out)
+	return glob.ResolveOutput(v.repoRoot, filepath.Join(v.repoRoot, bundlePath), out)
 }

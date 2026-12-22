@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/vcwx/rpm/glob"
 	"github.com/vcwx/rpm/models"
 )
 
@@ -116,6 +118,28 @@ func (c *Config) Repo() *RepoConfig {
 	return c.repo
 }
 
+func (c *Config) WatchPatterns(target *models.Target) []string {
+	bundleRoot := filepath.Join(c.repoRoot, target.BundlePath)
+	patterns := make([]string, 0, len(target.In)+len(target.Config.Dotenv.Files)+1)
+	if len(target.In) == 0 {
+		patterns = append(patterns, glob.Escape(bundleRoot))
+	}
+	for _, input := range target.In {
+		patterns = append(patterns, glob.Resolve(c.repoRoot, bundleRoot, input))
+	}
+	if target.Config.Dotenv.Enabled {
+		for _, file := range append([]string{".env"}, target.Config.Dotenv.Files...) {
+			patterns = append(patterns, glob.Resolve(c.repoRoot, bundleRoot, file))
+		}
+	}
+	return patterns
+}
+
+func (c *Config) WatchIgnore(target *models.Target, watched []string) []string {
+	ignored := slices.Concat(target.Config.Ignore, c.repo.Logs.filePatterns())
+	return glob.ResolveIgnored(c.repoRoot, filepath.Join(c.repoRoot, target.BundlePath), watched, ignored)
+}
+
 func (c *Config) Bundles() map[string]*models.Bundle {
 	return c.bundles
 }
@@ -123,27 +147,16 @@ func (c *Config) Bundles() map[string]*models.Bundle {
 func (c *Config) EnvironmentDependencies() map[string]models.EnvironmentDependency {
 	deps := make(map[string]models.EnvironmentDependency, len(c.repo.Env.Deps))
 	for _, dep := range c.repo.Env.Deps {
-		deps[dep.Name] = models.EnvironmentDependency{
-			Name:         dep.Name,
-			Image:        dep.Image,
-			Env:          dep.Env,
-			Ports:        dep.Ports,
-			Volumes:      dep.Volumes,
-			ReadinessCmd: dep.ReadinessCmd,
-		}
+		deps[dep.Name] = models.EnvironmentDependency(dep)
 	}
 	return deps
-}
-
-func (c *Config) AllTargets() []*models.Target {
-	return c.QueryTargets(nil)
 }
 
 func (c *Config) QueryTargets(query func(*models.Target) bool) []*models.Target {
 	var targets []*models.Target
 	for _, bundle := range c.bundles {
 		for _, target := range bundle.Targets {
-			if query == nil || query(target) {
+			if query(target) {
 				targets = append(targets, target)
 			}
 		}

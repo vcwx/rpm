@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"net"
-	"os/exec"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,11 +22,14 @@ import (
 	sdkvolume "github.com/docker/go-sdk/volume"
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
 	mobynetwork "github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 	"github.com/pkg/errors"
+	"github.com/vcwx/rpm/config"
 	envruntime "github.com/vcwx/rpm/environments/runtime"
-	envstarlark "github.com/vcwx/rpm/environments/starlark"
+	rpmexec "github.com/vcwx/rpm/exec"
+	"golang.org/x/sync/errgroup"
 )
 
 type Backend interface {
@@ -32,6 +37,8 @@ type Backend interface {
 	EnsureVolume(ctx context.Context, name string) (bool, error)
 	EnsureContainer(ctx context.Context, spec ContainerSpec) (ContainerState, error)
 	FollowContainerLogs(ctx context.Context, name string, since time.Time, stdout io.Writer, stderr io.Writer) error
+	WaitContainer(ctx context.Context, name string) (int64, error)
+	StopContainer(ctx context.Context, name string) error
 	RemoveContainer(ctx context.Context, name string) error
 	RemoveNetwork(ctx context.Context, name string) error
 	RemoveVolume(ctx context.Context, name string) error
@@ -50,18 +57,22 @@ type Options struct {
 	Backend         Backend
 	PortAllocator   PortAllocator
 	VolumeNamer     VolumeNamer
+	CacheDir        string
 	ReadinessRunner ReadinessRunner
 	EventSink       envruntime.EventSink
 	Shell           string
+	Stop            config.StopConfig
+	CleanVolumes    bool
 }
 
 type ContainerSpec struct {
-	Name    string
-	Image   string
-	Network string
-	Env     map[string]string
-	Ports   []string
-	Volumes []string
+	Name        string
+	Image       string
+	Network     string
+	Env         map[string]string
+	Ports       []string
+	Volumes     []string
+	StopTimeout *time.Duration
 }
 
 type ContainerState struct {
@@ -69,7 +80,8 @@ type ContainerState struct {
 	// Ports maps container ports ("27017/tcp") to the host ports an existing
 	// container is actually bound to. Reused containers keep the bindings they
 	// were created with, which may differ from the ports in the current spec.
-	Ports map[string]string
+	Ports            map[string]string
+	AnonymousVolumes []string
 }
 
 type CLI struct {
@@ -77,6 +89,7 @@ type CLI struct {
 	backend         Backend
 	portAllocator   PortAllocator
 	volumeNamer     VolumeNamer
+	cacheDir        string
 	readinessRunner ReadinessRunner
 	eventSink       envruntime.EventSink
 	shell           string
@@ -92,19 +105,22 @@ func NewCLI(opts Options) *CLI {
 	}
 	backend := opts.Backend
 	if backend == nil {
-		backend = sdkBackend{}
+		backend = sdkBackend{cleanVolumes: opts.CleanVolumes}
 	}
 	portAllocator := opts.PortAllocator
 	if portAllocator == nil {
 		portAllocator = ephemeralPortAllocator{}
 	}
 	volumeNamer := opts.VolumeNamer
+	if volumeNamer == nil && opts.CacheDir != "" {
+		volumeNamer = NewFileVolumeNamer(namedVolumesPath(opts.CacheDir), opts.Project)
+	}
 	if volumeNamer == nil {
 		volumeNamer = NewMemoryVolumeNamer(project)
 	}
 	readinessRunner := opts.ReadinessRunner
 	if readinessRunner == nil {
-		readinessRunner = shellReadinessRunner{}
+		readinessRunner = shellReadinessRunner{stop: opts.Stop}
 	}
 	shell := opts.Shell
 	if shell == "" {
@@ -115,13 +131,14 @@ func NewCLI(opts Options) *CLI {
 		backend:         backend,
 		portAllocator:   portAllocator,
 		volumeNamer:     volumeNamer,
+		cacheDir:        opts.CacheDir,
 		readinessRunner: readinessRunner,
 		eventSink:       opts.EventSink,
 		shell:           shell,
 	}
 }
 
-func (c *CLI) Up(ctx context.Context, blueprint string, plan *envstarlark.RuntimePlan) (envruntime.DependencyStartup, error) {
+func (c *CLI) Up(ctx context.Context, blueprint string, plan *envruntime.Plan) (envruntime.DependencyStartup, error) {
 	dependencies, err := c.normalizeDependencies(blueprint, plan.Dependencies)
 	if err != nil {
 		return envruntime.DependencyStartup{}, err
@@ -156,31 +173,33 @@ func (c *CLI) Up(ctx context.Context, blueprint string, plan *envstarlark.Runtim
 				createdVolumes = append(createdVolumes, volume)
 			}
 		}
-		for _, name := range c.containerNames(blueprint, dep) {
-			logSince := time.Now().UTC()
-			spec, mappings, err := c.containerSpec(ctx, network, name, dep, volumeBinds)
-			if err != nil {
+		name := c.containerName(blueprint, dep)
+		logSince := time.Now().UTC()
+		spec, mappings, err := c.containerSpec(ctx, network, name, dep, volumeBinds)
+		if err != nil {
+			return fail(dep.Ref, err)
+		}
+		state, err := c.ensureContainer(ctx, spec, mappings)
+		if err != nil {
+			return fail(dep.Ref, err)
+		}
+		if state.Created {
+			startedContainers = append(startedContainers, name)
+		}
+		if c.cacheDir != "" && len(state.AnonymousVolumes) > 0 {
+			if err := recordAnonymousVolumes(anonymousVolumesPath(c.cacheDir), blueprint, state.AnonymousVolumes); err != nil {
 				return fail(dep.Ref, err)
-			}
-			state, err := c.ensureContainer(ctx, spec, mappings)
-			if err != nil {
-				return fail(dep.Ref, err)
-			}
-			if state.Created {
-				startedContainers = append(startedContainers, name)
-			}
-			c.startLogFollower(ctx, name, dep.Ref, logSince)
-			env, err := dependencyPortEnv(name, dep, mappings, state)
-			if err != nil {
-				return fail(dep.Ref, err)
-			}
-			if err = c.runReadiness(ctx, name, dep, env); err != nil {
-				return fail(dep.Ref, err)
-			}
-			for key, value := range env {
-				startup.Env[key] = value
 			}
 		}
+		c.startLogFollower(ctx, name, dep.Ref, logSince)
+		env, err := dependencyPortEnv(name, dep, mappings, state)
+		if err != nil {
+			return fail(dep.Ref, err)
+		}
+		if err = c.runReadiness(ctx, name, dep, env); err != nil {
+			return fail(dep.Ref, err)
+		}
+		maps.Copy(startup.Env, env)
 	}
 	return startup, nil
 }
@@ -223,35 +242,23 @@ func (c *CLI) stopLogFollowers() {
 	c.followerWG.Wait()
 }
 
-func (c *CLI) normalizeDependencies(blueprint string, dependencies []envstarlark.Dependency) ([]envstarlark.Dependency, error) {
-	seen := make(map[string]envstarlark.Dependency)
-	normalized := make([]envstarlark.Dependency, 0, len(dependencies))
+func (c *CLI) normalizeDependencies(blueprint string, dependencies []envruntime.Dependency) ([]envruntime.Dependency, error) {
+	seen := make(map[string]envruntime.Dependency)
+	normalized := make([]envruntime.Dependency, 0, len(dependencies))
 	for _, dep := range dependencies {
-		for _, name := range c.containerNames(blueprint, dep) {
-			existing, ok := seen[name]
-			if !ok {
-				seen[name] = dep
-				normalized = append(normalized, dep)
-				continue
-			}
-			if sameDependency(existing, dep) {
-				continue
-			}
-			return nil, envruntime.NewDependencyError(dep.Ref, fmt.Errorf("duplicate dependency container %q for refs %q and %q", name, existing.Ref, dep.Ref))
+		name := c.containerName(blueprint, dep)
+		existing, ok := seen[name]
+		if !ok {
+			seen[name] = dep
+			normalized = append(normalized, dep)
+			continue
 		}
+		if reflect.DeepEqual(existing, dep) {
+			continue
+		}
+		return nil, envruntime.NewDependencyError(dep.Ref, fmt.Errorf("duplicate dependency container %q for refs %q and %q", name, existing.Ref, dep.Ref))
 	}
 	return normalized, nil
-}
-
-func sameDependency(left, right envstarlark.Dependency) bool {
-	return left.Ref == right.Ref &&
-		left.ConfigPath == right.ConfigPath &&
-		left.Name == right.Name &&
-		left.Image == right.Image &&
-		reflect.DeepEqual(left.Env, right.Env) &&
-		reflect.DeepEqual(left.Ports, right.Ports) &&
-		reflect.DeepEqual(left.Volumes, right.Volumes) &&
-		left.ReadinessCmd == right.ReadinessCmd
 }
 
 func (c *CLI) cleanup(ctx context.Context, network string, createdNetwork bool, containers []string, volumes []string) error {
@@ -261,6 +268,11 @@ func (c *CLI) cleanup(ctx context.Context, network string, createdNetwork bool, 
 			msgs = append(msgs, err.Error())
 		}
 	}
+	var stops sync.WaitGroup
+	for _, name := range containers {
+		stops.Go(func() { _ = c.backend.StopContainer(ctx, name) })
+	}
+	stops.Wait()
 	for i := len(containers) - 1; i >= 0; i-- {
 		record(c.backend.RemoveContainer(ctx, containers[i]))
 	}
@@ -313,7 +325,7 @@ func reusablePorts(mappings []portMapping, actual map[string]string) bool {
 // Created containers bind the ports published by this run; reused containers
 // keep the bindings they were created with, so the ports reported by the
 // backend are the source of truth.
-func dependencyPortEnv(name string, dep envstarlark.Dependency, mappings []portMapping, state ContainerState) (map[string]string, error) {
+func dependencyPortEnv(name string, dep envruntime.Dependency, mappings []portMapping, state ContainerState) (map[string]string, error) {
 	if len(mappings) == 0 {
 		return nil, nil
 	}
@@ -344,7 +356,7 @@ func portKey(value string) string {
 	return strings.TrimSpace(port) + "/" + strings.TrimSpace(proto)
 }
 
-func (c *CLI) runReadiness(ctx context.Context, container string, dep envstarlark.Dependency, env map[string]string) error {
+func (c *CLI) runReadiness(ctx context.Context, container string, dep envruntime.Dependency, env map[string]string) error {
 	if strings.TrimSpace(dep.ReadinessCmd) == "" {
 		return nil
 	}
@@ -353,34 +365,48 @@ func (c *CLI) runReadiness(ctx context.Context, container string, dep envstarlar
 		values[key] = value
 	}
 	values["DOCKER_CONTAINER_NAME"] = container
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	go func() {
+		if status, err := c.backend.WaitContainer(ctx, container); err == nil && status != 0 {
+			cancel(fmt.Errorf("container exited with status %d", status))
+		}
+	}()
 	if err := c.readinessRunner.Run(ctx, c.shell, dep.ReadinessCmd, values); err != nil {
+		if ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
 		return errors.Wrapf(err, "%s readiness check failed", dep.Name)
 	}
 	return nil
 }
 
-type shellReadinessRunner struct{}
-
-func (shellReadinessRunner) Run(ctx context.Context, shell string, command string, env map[string]string) error {
-	parts := strings.Fields(shell)
-	if len(parts) == 0 {
-		parts = []string{"/bin/sh"}
-	}
-	args := append([]string{}, parts[1:]...)
-	args = append(args, "-c", command)
-	cmd := exec.CommandContext(ctx, parts[0], args...)
-	cmd.Env = envruntime.ProcessEnv(env)
-	return cmd.Run()
+type shellReadinessRunner struct {
+	stop config.StopConfig
 }
 
-func (c *CLI) Down(ctx context.Context, blueprint string, plan *envstarlark.RuntimePlan) error {
+func (r shellReadinessRunner) Run(ctx context.Context, shell string, command string, env map[string]string) error {
+	process, err := rpmexec.StartProcess(ctx, command, &rpmexec.ShellOptions{Shell: shell, Stop: r.stop, Env: rpmexec.ProcessEnv(env)})
+	if err != nil {
+		return err
+	}
+	return process.Wait()
+}
+
+func (c *CLI) Down(ctx context.Context, blueprint string, plan *envruntime.Plan) error {
 	c.stopLogFollowers()
+	var removals errgroup.Group
 	for _, dep := range plan.Dependencies {
-		for _, name := range c.containerNames(blueprint, dep) {
+		name := c.containerName(blueprint, dep)
+		removals.Go(func() error {
 			if err := c.backend.RemoveContainer(ctx, name); err != nil && !isMissingDockerResource(err) {
 				return err
 			}
-		}
+			return nil
+		})
+	}
+	if err := removals.Wait(); err != nil {
+		return err
 	}
 	if err := c.backend.RemoveNetwork(ctx, c.networkName(blueprint)); err != nil && !isMissingDockerResource(err) {
 		return err
@@ -388,10 +414,39 @@ func (c *CLI) Down(ctx context.Context, blueprint string, plan *envstarlark.Runt
 	return nil
 }
 
+func (c *CLI) Prune(ctx context.Context, blueprint string, all bool) error {
+	anonymous, err := readVolumeCache[[]string](anonymousVolumesPath(c.cacheDir))
+	if err != nil {
+		return err
+	}
+	if err := c.pruneVolumes(ctx, anonymousVolumesPath(c.cacheDir), blueprint, anonymous[blueprint]); err != nil || !all {
+		return err
+	}
+	named, err := readVolumeCache[map[string]map[string]string](namedVolumesPath(c.cacheDir))
+	if err != nil {
+		return err
+	}
+	names := []string{}
+	for _, volumes := range named[blueprint] {
+		names = slices.AppendSeq(names, maps.Values(volumes))
+	}
+	return c.pruneVolumes(ctx, namedVolumesPath(c.cacheDir), blueprint, names)
+}
+
+func (c *CLI) pruneVolumes(ctx context.Context, cachePath string, blueprint string, names []string) error {
+	for _, name := range names {
+		if err := c.backend.RemoveVolume(ctx, name); err != nil && !isMissingDockerResource(err) {
+			return err
+		}
+	}
+	return PruneVolumeCache(cachePath, blueprint)
+}
+
 type sdkClientFactory func(context.Context) (sdkclient.SDKClient, error)
 
 type sdkBackend struct {
-	newClient sdkClientFactory
+	newClient    sdkClientFactory
+	cleanVolumes bool
 }
 
 func (b sdkBackend) EnsureNetwork(ctx context.Context, name string) (bool, error) {
@@ -401,7 +456,7 @@ func (b sdkBackend) EnsureNetwork(ctx context.Context, name string) (bool, error
 	}
 	defer func() { _ = cli.Close() }()
 
-	if _, err = sdknetwork.FindByName(ctx, name, sdknetwork.WithListClient(cli)); err == nil {
+	if _, err = findNetwork(ctx, cli, name); err == nil {
 		return false, nil
 	} else if !isMissingDockerResource(err) {
 		return false, errors.Wrapf(err, "find docker network %s", name)
@@ -411,10 +466,23 @@ func (b sdkBackend) EnsureNetwork(ctx context.Context, name string) (bool, error
 	} else if !isExistingDockerNetwork(err) {
 		return false, errors.Wrapf(err, "create docker network %s", name)
 	}
-	if _, err = sdknetwork.FindByName(ctx, name, sdknetwork.WithListClient(cli)); err != nil {
+	if _, err = findNetwork(ctx, cli, name); err != nil {
 		return false, errors.Wrapf(err, "find existing docker network %s", name)
 	}
 	return false, nil
+}
+
+func findNetwork(ctx context.Context, cli sdkclient.SDKClient, name string) (mobynetwork.Summary, error) {
+	networks, err := cli.NetworkList(ctx, client.NetworkListOptions{Filters: make(client.Filters).Add("name", name)})
+	if err != nil {
+		return mobynetwork.Summary{}, err
+	}
+	for _, network := range networks.Items {
+		if network.Name == name {
+			return network, nil
+		}
+	}
+	return mobynetwork.Summary{}, errors.Wrapf(errdefs.ErrNotFound, "docker network %s", name)
 }
 
 func (b sdkBackend) EnsureVolume(ctx context.Context, name string) (bool, error) {
@@ -464,7 +532,7 @@ func (b sdkBackend) EnsureContainer(ctx context.Context, spec ContainerSpec) (Co
 
 	found, err := cli.FindContainerByName(ctx, spec.Name)
 	if err == nil {
-		state, reused, err := reuseExistingContainer(ctx, cli, found, spec)
+		state, reused, err := b.reuseExistingContainer(ctx, cli, found, spec)
 		if err != nil {
 			return ContainerState{}, err
 		}
@@ -493,10 +561,39 @@ func (b sdkBackend) EnsureContainer(ctx context.Context, spec ContainerSpec) (Co
 			hostConfig.Binds = append(hostConfig.Binds, spec.Volumes...)
 		}))
 	}
-	if _, err = sdkcontainer.Run(ctx, opts...); err != nil {
-		return ContainerState{}, errors.Wrapf(err, "run docker container %s", spec.Name)
+	if spec.StopTimeout != nil {
+		opts = append(opts, sdkcontainer.WithConfigModifier(func(settings *container.Config) {
+			settings.StopTimeout = new(int(math.Ceil(spec.StopTimeout.Seconds())))
+		}))
 	}
-	return ContainerState{Created: true}, nil
+	created, err := sdkcontainer.Run(ctx, opts...)
+	state := ContainerState{Created: true}
+	if err == nil && !b.cleanVolumes {
+		state.AnonymousVolumes, err = anonymousVolumes(ctx, created, spec.Volumes)
+	}
+	if err != nil {
+		err = errors.Wrapf(err, "run docker container %s", spec.Name)
+		if removeErr := sdkcontainer.Terminate(created); removeErr != nil {
+			return ContainerState{}, errors.Wrapf(err, "remove failed docker container: %v", removeErr)
+		}
+		return ContainerState{}, err
+	}
+	return state, nil
+}
+
+func anonymousVolumes(ctx context.Context, created *sdkcontainer.Container, namedBinds []string) ([]string, error) {
+	inspect, err := created.Inspect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	names := []string{}
+	for _, volume := range inspect.Container.Mounts {
+		named := slices.ContainsFunc(namedBinds, func(bind string) bool { return strings.HasPrefix(bind, volume.Name+":") })
+		if volume.Type == mount.TypeVolume && !named {
+			names = append(names, volume.Name)
+		}
+	}
+	return names, nil
 }
 
 func (b sdkBackend) FollowContainerLogs(ctx context.Context, name string, since time.Time, stdout io.Writer, stderr io.Writer) error {
@@ -531,23 +628,38 @@ func (b sdkBackend) FollowContainerLogs(ctx context.Context, name string, since 
 	return err
 }
 
+func (b sdkBackend) WaitContainer(ctx context.Context, name string) (int64, error) {
+	cli, err := b.client(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = cli.Close() }()
+	wait := cli.ContainerWait(ctx, name, client.ContainerWaitOptions{Condition: container.WaitConditionNotRunning})
+	select {
+	case err = <-wait.Error:
+		return 0, errors.Wrapf(err, "wait for docker container %s", name)
+	case result := <-wait.Result:
+		return result.StatusCode, nil
+	}
+}
+
 // reuseExistingContainer reuses a found dependency container, reporting the
 // host ports it is bound to. A stopped container that fails to start (for
 // example its host port has since been taken by another process) is removed so
 // the caller can create a fresh container bound to this run's ports.
-func reuseExistingContainer(ctx context.Context, cli sdkclient.SDKClient, found *container.Summary, spec ContainerSpec) (ContainerState, bool, error) {
+func (b sdkBackend) reuseExistingContainer(ctx context.Context, cli sdkclient.SDKClient, found *container.Summary, spec ContainerSpec) (ContainerState, bool, error) {
 	inspect, err := cli.ContainerInspect(ctx, found.ID, client.ContainerInspectOptions{})
 	if err != nil {
 		return ContainerState{}, false, errors.Wrapf(err, "inspect docker container %s", spec.Name)
 	}
-	if found.State == "running" {
-		return ContainerState{Ports: publishedPorts(inspect.Container)}, true, nil
-	}
 	startErr := error(nil)
-	if _, startErr = cli.ContainerStart(ctx, found.ID, client.ContainerStartOptions{}); startErr == nil {
+	if found.State != "running" {
+		_, startErr = cli.ContainerStart(ctx, found.ID, client.ContainerStartOptions{})
+	}
+	if startErr == nil {
 		return ContainerState{Ports: publishedPorts(inspect.Container)}, true, nil
 	}
-	if _, removeErr := cli.ContainerRemove(ctx, found.ID, client.ContainerRemoveOptions{Force: true}); removeErr != nil {
+	if removeErr := b.removeContainer(ctx, cli, found.ID); removeErr != nil {
 		return ContainerState{}, false, errors.Wrapf(removeErr, "remove unstartable docker container %s (start error: %v)", spec.Name, startErr)
 	}
 	return ContainerState{}, false, nil
@@ -579,7 +691,7 @@ func collectHostPorts(ports map[string]string, bindings mobynetwork.PortMap) {
 	}
 }
 
-func (b sdkBackend) RemoveContainer(ctx context.Context, name string) error {
+func (b sdkBackend) StopContainer(ctx context.Context, name string) error {
 	cli, err := b.client(ctx)
 	if err != nil {
 		return err
@@ -590,10 +702,31 @@ func (b sdkBackend) RemoveContainer(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	if _, err = cli.ContainerRemove(ctx, found.ID, client.ContainerRemoveOptions{Force: true}); err != nil {
+	if _, err = cli.ContainerStop(ctx, found.ID, client.ContainerStopOptions{}); err != nil {
+		return errors.Wrapf(err, "stop docker container %s", name)
+	}
+	return nil
+}
+
+func (b sdkBackend) RemoveContainer(ctx context.Context, name string) error {
+	if err := b.StopContainer(ctx, name); err != nil {
+		return err
+	}
+	cli, err := b.client(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = cli.Close() }()
+
+	if err = b.removeContainer(ctx, cli, name); err != nil {
 		return errors.Wrapf(err, "remove docker container %s", name)
 	}
 	return nil
+}
+
+func (b sdkBackend) removeContainer(ctx context.Context, cli sdkclient.SDKClient, id string) error {
+	_, err := cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: b.cleanVolumes})
+	return err
 }
 
 func (b sdkBackend) RemoveNetwork(ctx context.Context, name string) error {
@@ -603,7 +736,7 @@ func (b sdkBackend) RemoveNetwork(ctx context.Context, name string) error {
 	}
 	defer func() { _ = cli.Close() }()
 
-	found, err := sdknetwork.FindByName(ctx, name, sdknetwork.WithListClient(cli))
+	found, err := findNetwork(ctx, cli, name)
 	if err != nil {
 		return err
 	}
@@ -647,7 +780,6 @@ func isMissingDockerResource(err error) bool {
 	return strings.Contains(output, "no such container") ||
 		strings.Contains(output, "no such network") ||
 		strings.Contains(output, "no such volume") ||
-		strings.Contains(output, "no networks found") ||
 		(strings.Contains(output, "container ") && strings.Contains(output, " not found")) ||
 		(strings.Contains(output, "network ") && strings.Contains(output, " not found")) ||
 		(strings.Contains(output, "volume ") && strings.Contains(output, " not found"))
@@ -667,17 +799,18 @@ func (c *CLI) networkName(blueprint string) string {
 	return sanitize(c.project) + "-" + sanitize(blueprint)
 }
 
-func (c *CLI) containerSpec(ctx context.Context, network string, name string, dep envstarlark.Dependency, volumeBinds []string) (ContainerSpec, []portMapping, error) {
+func (c *CLI) containerSpec(ctx context.Context, network string, name string, dep envruntime.Dependency, volumeBinds []string) (ContainerSpec, []portMapping, error) {
 	ports, mappings, err := c.publishPorts(ctx, dep)
 	if err != nil {
 		return ContainerSpec{}, nil, err
 	}
 	spec := ContainerSpec{
-		Name:    name,
-		Image:   dep.Image,
-		Network: network,
-		Env:     dep.Env,
-		Ports:   ports,
+		Name:        name,
+		Image:       dep.Image,
+		Network:     network,
+		Env:         dep.Env,
+		Ports:       ports,
+		StopTimeout: dep.StopTimeout,
 	}
 	if len(volumeBinds) > 0 {
 		spec.Volumes = append([]string{}, volumeBinds...)
@@ -685,7 +818,7 @@ func (c *CLI) containerSpec(ctx context.Context, network string, name string, de
 	return spec, mappings, nil
 }
 
-func (c *CLI) resolveVolumes(ctx context.Context, blueprint string, dep envstarlark.Dependency) ([]string, []string, error) {
+func (c *CLI) resolveVolumes(ctx context.Context, blueprint string, dep envruntime.Dependency) ([]string, []string, error) {
 	if len(dep.Volumes) == 0 {
 		return nil, nil, nil
 	}
@@ -702,7 +835,7 @@ func (c *CLI) resolveVolumes(ctx context.Context, blueprint string, dep envstarl
 	return volumeNames, volumeBinds, nil
 }
 
-func (c *CLI) publishPorts(ctx context.Context, dep envstarlark.Dependency) ([]string, []portMapping, error) {
+func (c *CLI) publishPorts(ctx context.Context, dep envruntime.Dependency) ([]string, []portMapping, error) {
 	if len(dep.Ports) == 0 {
 		return nil, nil, nil
 	}
@@ -728,8 +861,8 @@ func (c *CLI) publishPorts(ctx context.Context, dep envstarlark.Dependency) ([]s
 	return ports, mappings, nil
 }
 
-func (c *CLI) containerNames(blueprint string, dep envstarlark.Dependency) []string {
-	return []string{c.networkName(blueprint) + "-" + sanitize(dep.Name)}
+func (c *CLI) containerName(blueprint string, dep envruntime.Dependency) string {
+	return c.networkName(blueprint) + "-" + sanitize(dep.Name)
 }
 
 var invalidNameChars = regexp.MustCompile(`[^a-zA-Z0-9_.-]+`)

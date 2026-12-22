@@ -13,6 +13,7 @@ import (
 )
 
 func TestRepoConfig_SetDefaults(t *testing.T) {
+	clean := true
 	tests := []struct {
 		name     string
 		initial  RepoConfig
@@ -24,8 +25,9 @@ func TestRepoConfig_SetDefaults(t *testing.T) {
 			expected: RepoConfig{
 				Shell: "/bin/sh",
 				Env: RepoEnvConfig{
-					Vars: map[string]string{},
-					Deps: []EnvironmentDependency{},
+					Vars:         map[string]string{},
+					Deps:         []EnvironmentDependency{},
+					CleanVolumes: &clean,
 				},
 				Init:   []InitStep{},
 				Ignore: []string{},
@@ -44,8 +46,9 @@ func TestRepoConfig_SetDefaults(t *testing.T) {
 			expected: RepoConfig{
 				Shell: "/bin/bash",
 				Env: RepoEnvConfig{
-					Vars: map[string]string{},
-					Deps: []EnvironmentDependency{},
+					Vars:         map[string]string{},
+					Deps:         []EnvironmentDependency{},
+					CleanVolumes: &clean,
 				},
 				Init:   []InitStep{},
 				Ignore: []string{},
@@ -75,6 +78,7 @@ func TestRepoConfig_SetDefaults(t *testing.T) {
 						Ports:   []string{},
 						Volumes: []string{},
 					}},
+					CleanVolumes: &clean,
 				},
 				Init:   []InitStep{},
 				Ignore: []string{},
@@ -97,8 +101,9 @@ func TestRepoConfig_SetDefaults(t *testing.T) {
 			expected: RepoConfig{
 				Shell: "/bin/sh",
 				Env: RepoEnvConfig{
-					Vars: map[string]string{},
-					Deps: []EnvironmentDependency{},
+					Vars:         map[string]string{},
+					Deps:         []EnvironmentDependency{},
+					CleanVolumes: &clean,
 				},
 				Init:   []InitStep{},
 				Ignore: []string{},
@@ -397,60 +402,7 @@ func TestConfig_ResolveTarget(t *testing.T) {
 	}
 }
 
-func TestConfig_AllTargets(t *testing.T) {
-	tests := []struct {
-		name          string
-		bundles       map[string]*models.Bundle
-		expectedCount int
-	}{
-		{
-			name:          "no bundles",
-			bundles:       map[string]*models.Bundle{},
-			expectedCount: 0,
-		},
-		{
-			name: "single bundle single target",
-			bundles: map[string]*models.Bundle{
-				"core": {
-					Name: "core",
-					Targets: []*models.Target{
-						{Name: "app_build", BundleName: "core"},
-					},
-				},
-			},
-			expectedCount: 1,
-		},
-		{
-			name: "multiple bundles multiple targets",
-			bundles: map[string]*models.Bundle{
-				"core": {
-					Name: "core",
-					Targets: []*models.Target{
-						{Name: "app_build", BundleName: "core"},
-						{Name: "serve", BundleName: "core"},
-					},
-				},
-				"api": {
-					Name: "api",
-					Targets: []*models.Target{
-						{Name: "server_build", BundleName: "api"},
-					},
-				},
-			},
-			expectedCount: 3,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := &Config{bundles: tt.bundles}
-			targets := cfg.AllTargets()
-			assert.Len(t, targets, tt.expectedCount)
-		})
-	}
-}
-
-func TestConfig_AllTargetsSorted(t *testing.T) {
+func TestConfig_QueryTargetsSorted(t *testing.T) {
 	cfg := &Config{
 		bundles: map[string]*models.Bundle{
 			"z": {
@@ -469,7 +421,7 @@ func TestConfig_AllTargetsSorted(t *testing.T) {
 		},
 	}
 
-	targets := cfg.AllTargets()
+	targets := cfg.QueryTargets(func(*models.Target) bool { return true })
 
 	assert.Equal(t, []string{"a:b", "z:a", "z:b"}, []string{targets[0].ID(), targets[1].ID(), targets[2].ID()})
 }

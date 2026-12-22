@@ -34,6 +34,9 @@ Repo config options
 |----------------------------|--------|-----------|------------------------------------------------------------------------------------------------------------------------------|
 | `project.name`             | string | -         | Required. Used for generated resource names                                                                                  |
 | `shell`                    | string | `/bin/sh` | Shell used for all commands. Override with `RPM__SHELL`.                                                                     |
+| `stop.interrupt`           | string | `10s`     | Time to exit after interrupting but before SIGTERM                                                                           |
+| `stop.timeout`             | string | `20s`     | Total time to exit before SIGKILL                                                                                            |
+| `stop.reload`              | string | `5s`      | Time to exit before SIGKILL on reload                                                                                        |
 | `env.vars`                 | map    | -         | Environment variables applied to all commands                                                                                |
 | `env.deps`                 | list   | -         | Docker dependencies                                                                                                          |
 | `env.deps[].name`          | string | -         | Unique name referenced by bundles and blueprints                                                                             |
@@ -42,6 +45,8 @@ Repo config options
 | `env.deps[].ports`         | list   | -         | Publishes an ephemeral host port and injects `<NAME>_PORT`. Use `VAR=port` to set a custom name in your target dotenv files. |
 | `env.deps[].volumes`       | list   | -         | Container data paths - volume names are generated to prevent conflicts                                                       |
 | `env.deps[].readiness-cmd` | string | -         | Must exit zero before targets start                                                                                          |
+| `env.deps[].stop-timeout`  | string | `10s`     | Time to exit before SIGKILL - set on container creation                                                                      |
+| `env.clean-volumes`        | bool   | `true`    | Remove unnamed volumes with their container                                                                                  |
 | `init`                     | list   | -         | Steps with `label`, `check_cmd` and `install_cmd` run by `rpm init`                                                          |
 | `ignore`                   | list   | -         | Bundle path globs to ignore globally (good idea to ignore build directories here)                                            |
 | `logger.datetime.format`   | string | `RFC3339` | Go time layout for log timestamps                                                                                            |
@@ -102,7 +107,7 @@ Bundle config options
 | `targets[].env`                   | map            | -       | Environment variables applied to target                   |
 | `targets[].config.working_dir`    | string         | `local` | `local`, `repo_root` or a relative path                   |
 | `targets[].config.reload`         | bool           | `true`  | Restart on file change under `rpm env up`                 |
-| `targets[].config.ignore`         | list           | -       | Ignored globs for file watcher                            |
+| `targets[].config.ignore`         | list           | -       | Ignored globs for file watcher. Use `//` for repo root.   |
 | `targets[].config.index`          | int            | `0`     | Before and main target startup order under `rpm env up`   |
 | `targets[].config.readiness-cmd`  | string         | -       | Optional initial `rpm env up` gate after target launch    |
 | `targets[].config.dotenv.enabled` | bool           | `true`  | Load `.env` from the working dir                          |
@@ -135,15 +140,14 @@ targets:
 
 ## Environments
 
-| Command                   | Flags                                                                | Description                 |
-|---------------------------|----------------------------------------------------------------------|-----------------------------|
-| `rpm env create <name>`   | `--target ref`, `--before ref`                                       | Create a blueprint          |
-| `rpm env edit <name>`     | `--add-target`, `--remove-target`, `--add-before`, `--remove-before` | Change refs                 |
-| `rpm env validate <name>` | -                                                                    | Validate all refs resolve   |
-| `rpm env render <name>`   | `--out path`                                                         | Generate `runtime.gen.star` |
-| `rpm env up <name>`       | `--no-reload`, `--no-deps`, `--non-interactive`                      | Start                       |
-| `rpm env down <name>`     | -                                                                    | Stop                        |
-| `rpm env prune <name>`    | -                                                                    | Remove cached resources     |
+| Command                   | Flags                                                                | Description                                            |
+|---------------------------|----------------------------------------------------------------------|--------------------------------------------------------|
+| `rpm env create <name>`   | `--target ref`, `--before ref`                                       | Create a blueprint                                     |
+| `rpm env edit <name>`     | `--add-target`, `--remove-target`, `--add-before`, `--remove-before` | Change refs                                            |
+| `rpm env validate <name>` | -                                                                    | Validate all refs resolve                              |
+| `rpm env up <name>`       | `--no-reload`, `--no-deps`, `--non-interactive`                      | Start                                                  |
+| `rpm env down <name>`     | -                                                                    | Stop                                                   |
+| `rpm env prune <name>`    | `--all`                                                              | Remove unnamed volumes, or named ones too with `--all` |
 
 ```yaml
 version: 1

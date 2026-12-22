@@ -2,8 +2,10 @@ package exec
 
 import (
 	"bufio"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/vcwx/rpm/config"
@@ -11,57 +13,64 @@ import (
 	"github.com/vcwx/rpm/pathsafe"
 )
 
+const (
+	DependencyEnvBegin = "# >>> rpm dependency env (managed by `rpm env up`) >>>"
+	DependencyEnvEnd   = "# <<< rpm dependency env <<<"
+)
+
 func ComposeEnv(repoRoot string, repo *config.RepoConfig, bundle *models.Bundle, target *models.Target) []string {
-	overrides := make([]string, 0)
+	roots := map[string]string{"REPO_ROOT": repoRoot, "BUNDLE_ROOT": filepath.Join(repoRoot, bundle.Path)}
+	return ProcessEnv(targetEnv(repoRoot, repo, bundle, target, roots, true))
+}
 
-	for k, v := range repo.Env.Vars {
-		overrides = append(overrides, k+"="+v)
+func ConfiguredEnv(repoRoot string, repo *config.RepoConfig, bundle *models.Bundle, target *models.Target) map[string]string {
+	return targetEnv(repoRoot, repo, bundle, target, nil, false)
+}
+
+func targetEnv(repoRoot string, repo *config.RepoConfig, bundle *models.Bundle, target *models.Target, roots map[string]string, withDependencyEnv bool) map[string]string {
+	env := make(map[string]string)
+	maps.Copy(env, repo.Env.Vars)
+	maps.Copy(env, roots)
+	maps.Copy(env, bundle.Env)
+	maps.Copy(env, target.Env)
+	maps.Copy(env, loadTargetDotenv(filepath.Join(repoRoot, bundle.Path), target, withDependencyEnv))
+	return env
+}
+
+func loadTargetDotenv(bundleRoot string, target *models.Target, withDependencyEnv bool) map[string]string {
+	vars := make(map[string]string)
+	if !target.Config.Dotenv.Enabled {
+		return vars
 	}
 
-	overrides = append(overrides, "REPO_ROOT="+repoRoot)
-
-	bundleRoot := filepath.Join(repoRoot, bundle.Path)
-	overrides = append(overrides, "BUNDLE_ROOT="+bundleRoot)
-
-	for k, v := range bundle.Env {
-		overrides = append(overrides, k+"="+v)
+	if dotenvVars, err := loadDotenv(filepath.Join(bundleRoot, ".env"), withDependencyEnv); err == nil {
+		maps.Copy(vars, dotenvVars)
 	}
 
-	for k, v := range target.Env {
-		overrides = append(overrides, k+"="+v)
-	}
-
-	if target.Config.Dotenv.Enabled {
-		dotenvPath := filepath.Join(bundleRoot, ".env")
-		if dotenvVars, err := LoadDotenv(dotenvPath); err == nil {
-			for k, v := range dotenvVars {
-				overrides = append(overrides, k+"="+v)
-			}
+	for _, file := range target.Config.Dotenv.Files {
+		pattern, err := pathsafe.Resolve(bundleRoot, file)
+		if err != nil {
+			continue
 		}
-
-		for _, file := range target.Config.Dotenv.Files {
-			pattern, err := pathsafe.Resolve(bundleRoot, file)
-			if err != nil {
-				continue
-			}
-			matches, err := filepath.Glob(pattern)
-			if err != nil || len(matches) == 0 {
-				matches = []string{pattern}
-			}
-			for _, filePath := range matches {
-				if fileVars, err := LoadDotenv(filePath); err == nil {
-					for k, v := range fileVars {
-						overrides = append(overrides, k+"="+v)
-					}
-				}
+		matches, err := filepath.Glob(pattern)
+		if err != nil || len(matches) == 0 {
+			matches = []string{pattern}
+		}
+		for _, filePath := range matches {
+			if fileVars, err := loadDotenv(filePath, withDependencyEnv); err == nil {
+				maps.Copy(vars, fileVars)
 			}
 		}
 	}
 
-	return MergeEnv(os.Environ(), overrides)
+	return vars
 }
 
 func LoadDotenv(path string) (map[string]string, error) {
+	return loadDotenv(path, true)
+}
+
+func loadDotenv(path string, withDependencyEnv bool) (map[string]string, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -70,11 +79,15 @@ func LoadDotenv(path string) (map[string]string, error) {
 
 	result := make(map[string]string)
 	scanner := bufio.NewScanner(file)
+	inDependencyEnv := false
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
+		if line == DependencyEnvBegin || line == DependencyEnvEnd {
+			inDependencyEnv = line == DependencyEnvBegin
+		}
 
-		if line == "" || strings.HasPrefix(line, "#") {
+		if line == "" || strings.HasPrefix(line, "#") || inDependencyEnv && !withDependencyEnv {
 			continue
 		}
 
@@ -99,27 +112,24 @@ func LoadDotenv(path string) (map[string]string, error) {
 	return result, scanner.Err()
 }
 
+func ProcessEnv(values map[string]string) []string {
+	return MergeEnv(os.Environ(), envList(values))
+}
+
 func MergeEnv(base, override []string) []string {
-	envMap := make(map[string]string)
-
-	for _, e := range base {
-		idx := strings.Index(e, "=")
-		if idx != -1 {
-			envMap[e[:idx]] = e[idx+1:]
+	merged := make(map[string]string)
+	for _, item := range slices.Concat(base, override) {
+		if key, value, ok := strings.Cut(item, "="); ok {
+			merged[key] = value
 		}
 	}
+	return envList(merged)
+}
 
-	for _, e := range override {
-		idx := strings.Index(e, "=")
-		if idx != -1 {
-			envMap[e[:idx]] = e[idx+1:]
-		}
+func envList(values map[string]string) []string {
+	env := make([]string, 0, len(values))
+	for _, key := range slices.Sorted(maps.Keys(values)) {
+		env = append(env, key+"="+values[key])
 	}
-
-	result := make([]string, 0, len(envMap))
-	for k, v := range envMap {
-		result = append(result, k+"="+v)
-	}
-
-	return result
+	return env
 }
