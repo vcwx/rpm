@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/vcwx/rpm/compare/v0.10.1...v0.11.0) (2026-12-23)
+
+
+### Features
+
+* remove starlark, prune volumes and other improvements ([#3](https://github.com/vcwx/rpm/issues/3)) ([fba4dc3](https://github.com/vcwx/rpm/commit/fba4dc3768820f877dcd49dd49a085fceab20914))
+
 ## [0.10.1](https://github.com/vcwx/rpm/compare/v0.10.0...v0.10.1) (2026-10-19)
 
 
