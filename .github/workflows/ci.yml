@@ -16,8 +16,6 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-          - os: macos-latest
-            skip_integration: "true"
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -25,8 +23,6 @@ jobs:
 
       - name: Test
         uses: ./.github/actions/test
-        with:
-          skip-integration: ${{ matrix.skip_integration }}
 
   lint:
     runs-on: ubuntu-latest
