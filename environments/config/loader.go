@@ -2,13 +2,16 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	rootconfig "github.com/vcwx/rpm/config"
 	"github.com/vcwx/rpm/models"
+	"github.com/vcwx/rpm/watcher"
 
 	"github.com/knadh/koanf/parsers/yaml"
 	"github.com/knadh/koanf/providers/file"
@@ -148,7 +151,7 @@ func (c *BlueprintConfig) SetDefaults() {
 		c.LiveReload.Enabled = &enabled
 	}
 	if c.LiveReload.Debounce == "" {
-		c.LiveReload.Debounce = "100ms"
+		c.LiveReload.Debounce = watcher.DefaultDebounce.String()
 	}
 	if c.Variables == nil {
 		c.Variables = make(map[string]string)
@@ -252,7 +255,7 @@ func sortBlueprint(blueprint *models.EnvironmentBlueprint) {
 		blueprint.Version = 1
 	}
 	if blueprint.ReloadPolicy.Debounce == "" {
-		blueprint.ReloadPolicy.Debounce = "100ms"
+		blueprint.ReloadPolicy.Debounce = watcher.DefaultDebounce.String()
 	}
 	if blueprint.Variables == nil {
 		blueprint.Variables = make(map[string]string)
@@ -316,12 +319,7 @@ func dependencyPolicyNode(policy models.DependencyPolicy) *yamlv3.Node {
 
 func stringMapNode(values map[string]string) *yamlv3.Node {
 	node := &yamlv3.Node{Kind: yamlv3.MappingNode}
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
+	for _, key := range slices.Sorted(maps.Keys(values)) {
 		node.Content = append(node.Content, scalarNode(key), scalarNode(values[key]))
 	}
 	return node

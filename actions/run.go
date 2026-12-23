@@ -32,8 +32,7 @@ func (a *RunAction) Execute(ctx context.Context, targetID string) (*models.Resul
 		return nil, &dag.TargetNotFoundError{ID: targetID}
 	}
 
-	subgraph := a.graph.SubgraphFor([]string{targetID})
-	sorted, err := subgraph.TopologicalSort()
+	sorted, err := a.graph.SubgraphFor([]string{targetID}).TopologicalSort()
 	if err != nil {
 		return nil, err
 	}

@@ -1,7 +1,6 @@
 package create_test
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,8 +12,7 @@ import (
 	rootconfig "github.com/vcwx/rpm/config"
 	envconfig "github.com/vcwx/rpm/environments/config"
 	envcreate "github.com/vcwx/rpm/environments/create"
-	"github.com/vcwx/rpm/environments/generator"
-	envstarlark "github.com/vcwx/rpm/environments/starlark"
+	envspec "github.com/vcwx/rpm/environments/spec"
 )
 
 func TestRunCreateNonInteractiveWritesSortedBlueprint(t *testing.T) {
@@ -34,7 +32,7 @@ func TestRunCreateNonInteractiveWritesSortedBlueprint(t *testing.T) {
 	assert.True(t, blueprint.DependencyPolicy.Enabled)
 	assert.Equal(t, []string{"mailhog", "postgres"}, blueprint.DependencyPolicy.Include)
 	assert.Empty(t, blueprint.DependencyPolicy.Exclude)
-	plan := readGeneratedPlan(t, repo, "local-stack")
+	plan := resolveBlueprint(t, repo, "local-stack")
 	assert.Equal(t, []string{"go-app:echo-123", "ts-app:web"}, []string{plan.Targets[0].Ref, plan.Targets[1].Ref})
 }
 
@@ -68,7 +66,7 @@ func TestRunCreateAndEditNonInteractiveBeforeTargets(t *testing.T) {
 	blueprint, err := envconfig.LoadBlueprint(repo, "local-stack")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"python-app:echo-456"}, blueprint.Before)
-	plan := readGeneratedPlan(t, repo, "local-stack")
+	plan := resolveBlueprint(t, repo, "local-stack")
 	assert.Equal(t, []string{"python-app:echo-456"}, []string{plan.BeforeTargets[0].Ref})
 }
 
@@ -149,7 +147,6 @@ func TestRunCreateInteractiveWritesBlueprint(t *testing.T) {
 	assert.Nil(t, blueprint.Targets[1].Reload)
 	assert.True(t, blueprint.DependencyPolicy.Enabled)
 	assert.Equal(t, []string{"mailhog", "postgres"}, blueprint.DependencyPolicy.Include)
-	assert.FileExists(t, generator.CachePath(repo, "local-stack"))
 }
 
 func TestRunCreateInteractiveCanGloballyDisableLiveReload(t *testing.T) {
@@ -185,7 +182,7 @@ func TestRunEditInteractiveRewritesBlueprint(t *testing.T) {
 	blueprint, err := envconfig.LoadBlueprint(repo, "local-stack")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"go-app:app_dev", "python-app:app_dev"}, []string{blueprint.Targets[0].Ref, blueprint.Targets[1].Ref})
-	plan := readGeneratedPlan(t, repo, "local-stack")
+	plan := resolveBlueprint(t, repo, "local-stack")
 	assert.Equal(t, []string{"go-app:app_dev", "python-app:app_dev"}, []string{plan.Targets[0].Ref, plan.Targets[1].Ref})
 }
 
@@ -234,12 +231,11 @@ targets:
 `), 0644))
 }
 
-func readGeneratedPlan(t *testing.T, repo *rootconfig.Config, name string) *envstarlark.RuntimePlan {
+func resolveBlueprint(t *testing.T, repo *rootconfig.Config, name string) *envspec.ResolvedEnvironment {
 	t.Helper()
-	path := generator.CachePath(repo, name)
-	data, err := os.ReadFile(path)
+	blueprint, err := envconfig.LoadBlueprint(repo, name)
 	require.NoError(t, err)
-	plan, err := envstarlark.InterpretSource(context.Background(), name, path, data)
+	resolved, err := envspec.Resolve(repo, blueprint)
 	require.NoError(t, err)
-	return plan
+	return resolved
 }

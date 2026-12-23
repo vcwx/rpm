@@ -22,24 +22,3 @@ func Resolve(root, rel string) (string, error) {
 	}
 	return joined, nil
 }
-
-func MatchSuffix(suffix, rel string) bool {
-	suffix = strings.Trim(filepath.ToSlash(suffix), "/")
-	rel = strings.Trim(filepath.ToSlash(rel), "/")
-	if suffix == "" {
-		return true
-	}
-	sufSegs := strings.Split(suffix, "/")
-	relSegs := strings.Split(rel, "/")
-	if len(relSegs) < len(sufSegs) {
-		return false
-	}
-	offset := len(relSegs) - len(sufSegs)
-	for i, seg := range sufSegs {
-		matched, err := filepath.Match(seg, relSegs[offset+i])
-		if err != nil || !matched {
-			return false
-		}
-	}
-	return true
-}

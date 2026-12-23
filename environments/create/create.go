@@ -5,17 +5,19 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	rootconfig "github.com/vcwx/rpm/config"
 	envconfig "github.com/vcwx/rpm/environments/config"
-	"github.com/vcwx/rpm/environments/generator"
 	envspec "github.com/vcwx/rpm/environments/spec"
 	envtui "github.com/vcwx/rpm/environments/tui"
 	"github.com/vcwx/rpm/models"
+	"github.com/vcwx/rpm/watcher"
 
 	"github.com/pkg/errors"
 )
@@ -79,7 +81,7 @@ func createNonInteractive(repo *rootconfig.Config, opts CreateOptions) error {
 	if err != nil {
 		return err
 	}
-	return writeBlueprintAndGenerated(repo, blueprint)
+	return writeResolvableBlueprint(repo, blueprint)
 }
 
 func editNonInteractive(repo *rootconfig.Config, opts EditOptions) error {
@@ -127,15 +129,16 @@ func editNonInteractive(repo *rootconfig.Config, opts EditOptions) error {
 		targets[ref] = target
 	}
 	blueprint.Targets = targetSlice(targets)
-	blueprint.Before = beforeSlice(before)
+	blueprint.Before = slices.Sorted(maps.Keys(before))
 	if len(blueprint.Targets) == 0 {
 		return ErrMissingTargets
 	}
-	if err := validateBeforeRefs(repo, targetRefs(targets), blueprint.Before); err != nil {
+	targetRefs := slices.Sorted(maps.Keys(targets))
+	if err := validateBeforeRefs(repo, targetRefs, blueprint.Before); err != nil {
 		return err
 	}
-	blueprint.DependencyPolicy = requiredDependencyPolicy(repo, append(targetRefs(targets), blueprint.Before...))
-	return writeBlueprintAndGenerated(repo, blueprint)
+	blueprint.DependencyPolicy = requiredDependencyPolicy(repo, append(targetRefs, blueprint.Before...))
+	return writeResolvableBlueprint(repo, blueprint)
 }
 
 func createInteractive(repo *rootconfig.Config, opts CreateOptions) error {
@@ -176,7 +179,7 @@ func createInteractive(repo *rootconfig.Config, opts CreateOptions) error {
 	if err != nil {
 		return err
 	}
-	return writeBlueprintAndGenerated(repo, blueprint)
+	return writeResolvableBlueprint(repo, blueprint)
 }
 
 func editInteractive(repo *rootconfig.Config, opts EditOptions) error {
@@ -194,7 +197,7 @@ func editInteractive(repo *rootconfig.Config, opts EditOptions) error {
 	}
 	prompt := newPrompt(in, out)
 	existingTargets := targetMap(blueprint.Targets)
-	targets, err := prompt.chooseTargets(repo.QueryTargets(environmentMainTarget), targetRefs(existingTargets))
+	targets, err := prompt.chooseTargets(repo.QueryTargets(environmentMainTarget), slices.Sorted(maps.Keys(existingTargets)))
 	if err != nil {
 		return err
 	}
@@ -217,18 +220,14 @@ func editInteractive(repo *rootconfig.Config, opts EditOptions) error {
 		}
 	}
 	next.Variables = blueprint.Variables
-	return writeBlueprintAndGenerated(repo, next)
+	return writeResolvableBlueprint(repo, next)
 }
 
-func writeBlueprintAndGenerated(repo *rootconfig.Config, blueprint *models.EnvironmentBlueprint) error {
+func writeResolvableBlueprint(repo *rootconfig.Config, blueprint *models.EnvironmentBlueprint) error {
 	if err := envconfig.WriteBlueprint(repo, blueprint); err != nil {
 		return err
 	}
-	resolved, err := envspec.Resolve(repo, blueprint)
-	if err != nil {
-		return err
-	}
-	_, err = generator.Write(repo, resolved, "")
+	_, err := envspec.Resolve(repo, blueprint)
 	return err
 }
 
@@ -273,7 +272,7 @@ func buildBlueprint(repo *rootconfig.Config, name string, targetRefs []string, b
 		DependencyPolicy: requiredDependencyPolicy(repo, append(append([]string{}, targetRefs...), before...)),
 		ReloadPolicy: models.ReloadPolicy{
 			Enabled:  reload,
-			Debounce: "100ms",
+			Debounce: watcher.DefaultDebounce.String(),
 		},
 	}, nil
 }
@@ -292,21 +291,10 @@ func environmentBeforeTarget(target *models.Target) bool {
 }
 
 func normalizeBeforeRefs(repo *rootconfig.Config, targetRefs []string, beforeRefs []string) ([]string, error) {
-	seen := make(map[string]bool)
-	before := make([]string, 0, len(beforeRefs))
-	for _, ref := range beforeRefs {
-		if seen[ref] {
-			return nil, errors.Wrapf(envconfig.ErrDuplicateBlueprintRef, "%s", ref)
-		}
-		if err := validateTargetRef(repo, ref); err != nil {
-			return nil, err
-		}
-		seen[ref] = true
-		before = append(before, ref)
-	}
-	if err := validateBeforeRefs(repo, targetRefs, before); err != nil {
+	if err := validateBeforeRefs(repo, targetRefs, beforeRefs); err != nil {
 		return nil, err
 	}
+	before := append([]string{}, beforeRefs...)
 	sort.Strings(before)
 	return before, nil
 }
@@ -386,24 +374,6 @@ func targetSlice(targets map[string]models.EnvironmentTarget) []models.Environme
 	sort.Slice(result, func(i, j int) bool {
 		return result[i].Ref < result[j].Ref
 	})
-	return result
-}
-
-func targetRefs(targets map[string]models.EnvironmentTarget) []string {
-	refs := make([]string, 0, len(targets))
-	for ref := range targets {
-		refs = append(refs, ref)
-	}
-	sort.Strings(refs)
-	return refs
-}
-
-func beforeSlice(refs map[string]bool) []string {
-	result := make([]string, 0, len(refs))
-	for ref := range refs {
-		result = append(result, ref)
-	}
-	sort.Strings(result)
 	return result
 }
 

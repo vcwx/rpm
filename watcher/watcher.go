@@ -3,166 +3,164 @@ package watcher
 import (
 	"context"
 	"fmt"
-	"os"
+	"io/fs"
 	"path/filepath"
-	"strings"
-	"sync"
+	"slices"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/vcwx/rpm/glob"
+	"github.com/vcwx/rpm/pathsafe"
 )
 
+const DefaultDebounce = 200 * time.Millisecond
+
 type Watcher struct {
-	paths    []string
-	ignore   []string
-	onChange func(path string)
-	fsw      *fsnotify.Watcher
-	debounce time.Duration
-	mu       sync.Mutex
+	patterns    []string
+	ignore      []string
+	onChange    func(path string, received time.Time)
+	fsw         *fsnotify.Watcher
+	debounce    time.Duration
+	hasSelected map[string]bool
 }
 
-func NewWatcher(paths []string, ignore []string) (*Watcher, error) {
-	return NewWatcherWithDebounce(paths, ignore, 100*time.Millisecond)
-}
-
-func NewWatcherWithDebounce(paths []string, ignore []string, debounce time.Duration) (*Watcher, error) {
+func NewWatcher(patterns []string, ignore []string, debounce time.Duration, onChange func(path string, received time.Time)) (*Watcher, error) {
 	fsw, err := fsnotify.NewWatcher()
 	if err != nil {
 		return nil, fmt.Errorf("failed to create file watcher: %w", err)
 	}
 	if debounce <= 0 {
-		debounce = 100 * time.Millisecond
+		debounce = DefaultDebounce
 	}
 
 	return &Watcher{
-		paths:    paths,
-		ignore:   ignore,
-		fsw:      fsw,
-		debounce: debounce,
+		patterns:    patterns,
+		ignore:      ignore,
+		onChange:    onChange,
+		fsw:         fsw,
+		debounce:    debounce,
+		hasSelected: make(map[string]bool),
 	}, nil
-}
-
-func (w *Watcher) OnChange(fn func(path string)) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.onChange = fn
 }
 
 func (w *Watcher) Start(ctx context.Context) error {
 	defer func() { _ = w.fsw.Close() }()
 
-	for _, path := range w.paths {
-		if err := w.addRecursive(path); err != nil {
-			return fmt.Errorf("failed to watch path %s: %w", path, err)
+	for _, pattern := range w.patterns {
+		for _, base := range glob.Bases(pattern) {
+			w.watchNearest(base, base)
 		}
 	}
 
 	debouncer := NewDebouncer(w.debounce)
 	defer debouncer.Stop()
 
-	watchErr := make(chan error, 1)
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case event, ok := <-w.fsw.Events:
-				if !ok {
-					return
-				}
-
-				if w.shouldIgnore(event.Name) {
-					continue
-				}
-
-				if event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Remove) != 0 {
-					debouncer.Trigger(func() {
-						w.mu.Lock()
-						fn := w.onChange
-						w.mu.Unlock()
-
-						if fn != nil {
-							fn(event.Name)
-						}
-					})
-				}
-
-				if event.Op&fsnotify.Create != 0 {
-					info, err := os.Stat(event.Name)
-					if err == nil && info.IsDir() {
-						_ = w.addRecursive(event.Name)
-					}
-				}
-			case err, ok := <-w.fsw.Errors:
-				if !ok {
-					return
-				}
-				if err != nil {
-					select {
-					case watchErr <- err:
-					default:
-					}
-					return
-				}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-w.fsw.Errors:
+			return err
+		case event := <-w.fsw.Events:
+			received := time.Now()
+			if changed, ok := w.changedPath(event); ok {
+				debouncer.Trigger(func() { w.onChange(changed, received) })
 			}
 		}
-	}()
-
-	select {
-	case <-ctx.Done():
-		return nil
-	case err := <-watchErr:
-		return err
 	}
 }
 
-func (w *Watcher) Stop() {
-	_ = w.fsw.Close()
+func (w *Watcher) changedPath(event fsnotify.Event) (string, bool) {
+	if event.Has(fsnotify.Create) {
+		if file, found := w.addDirectories(event.Name, event.Name); found {
+			return file, true
+		}
+	}
+	if event.Has(fsnotify.Remove | fsnotify.Rename) {
+		if file, found := w.replaceDirectories(event); found {
+			return file, true
+		}
+	}
+	return event.Name, event.Has(fsnotify.Write|fsnotify.Create|fsnotify.Remove|fsnotify.Rename) && w.selects(event.Name)
 }
 
-func (w *Watcher) addRecursive(root string) error {
-	return filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+func (w *Watcher) replaceDirectories(event fsnotify.Event) (string, bool) {
+	if _, watched := w.hasSelected[event.Name]; !watched {
+		return "", false
+	}
+
+	movedSelected := false
+	for dir, hasSelected := range w.hasSelected {
+		if pathsafe.Contains(event.Name, dir) {
+			movedSelected = movedSelected || hasSelected && event.Has(fsnotify.Rename)
+			_ = w.fsw.Remove(dir)
+			delete(w.hasSelected, dir)
+		}
+	}
+
+	for _, pattern := range w.patterns {
+		for _, base := range glob.Bases(pattern) {
+			if !pathsafe.Contains(event.Name, base) {
+				continue
+			}
+			if file, found := w.watchNearest(base, event.Name); found {
+				return file, true
+			}
+		}
+	}
+	return event.Name, movedSelected
+}
+
+func (w *Watcher) watchNearest(base, changed string) (string, bool) {
+	for dir := base; ; dir = filepath.Dir(dir) {
+		file, found := w.addDirectories(dir, changed)
+		if _, watched := w.hasSelected[dir]; watched || dir == filepath.Dir(dir) {
+			return file, found
+		}
+	}
+}
+
+func (w *Watcher) addDirectories(root, changed string) (string, bool) {
+	selected, found := "", false
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-
-		if info.IsDir() {
-			base := filepath.Base(path)
-			if base == ".git" || base == "node_modules" || base == ".venv" || base == "__pycache__" {
-				return filepath.SkipDir
-			}
-
-			if w.shouldIgnore(path) {
-				return filepath.SkipDir
-			}
-
-			if err = w.fsw.Add(path); err != nil {
+		if !entry.IsDir() {
+			if found && w.hasSelected[filepath.Dir(path)] || !w.selects(path) {
 				return nil
 			}
+			if !found && pathsafe.Contains(changed, path) {
+				selected, found = path, true
+			}
+			return nil
 		}
-
+		if glob.SkipsDir(entry.Name()) || glob.MatchIgnored(w.ignore, path) || !w.mayContainSelected(path) {
+			return filepath.SkipDir
+		}
+		if err := w.fsw.Add(path); err != nil {
+			return filepath.SkipDir
+		}
+		if _, watched := w.hasSelected[path]; !watched {
+			w.hasSelected[path] = false
+		}
 		return nil
 	})
+	return selected, found
 }
 
-func (w *Watcher) shouldIgnore(path string) bool {
-	for _, pattern := range w.ignore {
-		if strings.Contains(pattern, "**") {
-			pattern = strings.ReplaceAll(pattern, "**", "*")
-		}
-
-		pattern = strings.TrimPrefix(pattern, "./")
-		pathRel := path
-
-		matched, err := filepath.Match(pattern, pathRel)
-		if err == nil && matched {
-			return true
-		}
-
-		if strings.Contains(path, strings.TrimSuffix(strings.TrimPrefix(pattern, "*"), "*")) {
-			return true
-		}
+func (w *Watcher) selects(path string) bool {
+	selected := slices.ContainsFunc(w.patterns, func(pattern string) bool {
+		return glob.MatchTree(pattern, path)
+	}) && !glob.MatchIgnored(w.ignore, path)
+	if _, watched := w.hasSelected[filepath.Dir(path)]; selected && watched {
+		w.hasSelected[filepath.Dir(path)] = true
 	}
+	return selected
+}
 
-	return false
+func (w *Watcher) mayContainSelected(dir string) bool {
+	return slices.ContainsFunc(w.patterns, func(pattern string) bool {
+		return glob.MayContainMatch(pattern, dir)
+	})
 }

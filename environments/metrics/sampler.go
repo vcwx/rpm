@@ -2,16 +2,24 @@ package metrics
 
 import (
 	"context"
+	"maps"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/process"
+	rpmexec "github.com/vcwx/rpm/exec"
 )
+
+type processUsage struct {
+	memBytes   uint64
+	cpuSeconds float64
+}
 
 type processSampler struct {
 	registry *Registry
-	usage    func(ctx context.Context, pid int32) (uint64, float64, bool)
+	usage    func(ctx context.Context, pids []int32) map[int32]processUsage
 	now      func() time.Time
 	cores    int
 
@@ -24,7 +32,7 @@ type processSampler struct {
 func NewSampler(registry *Registry) Sampler {
 	return &processSampler{
 		registry: registry,
-		usage:    subtreeUsage,
+		usage:    processTreeUsage,
 		now:      time.Now,
 		cores:    runtime.NumCPU(),
 		prevCPU:  make(map[string]float64),
@@ -50,27 +58,28 @@ func (s *processSampler) Sample(ctx context.Context) Snapshot {
 	nextCPU := make(map[string]float64, len(pids))
 	nextPID := make(map[string]int32, len(pids))
 
+	usage := s.usage(ctx, slices.Collect(maps.Values(pids)))
 	for ref, pid := range pids {
-		mem, cpuSeconds, ok := s.usage(ctx, pid)
+		used, ok := usage[pid]
 		if !ok {
 			continue
 		}
-		nextCPU[ref] = cpuSeconds
+		nextCPU[ref] = used.cpuSeconds
 		nextPID[ref] = pid
 
 		percent := 0.0
 		if !first && elapsed > 0 && s.prevPID[ref] == pid {
 			if prev, seen := s.prevCPU[ref]; seen {
-				if delta := cpuSeconds - prev; delta > 0 {
+				if delta := used.cpuSeconds - prev; delta > 0 {
 					percent = delta / elapsed / float64(cores) * 100
 				}
 			}
 		}
 
-		sample := Sample{CPU: percent, MemBytes: mem}
+		sample := Sample{CPU: percent, MemBytes: used.memBytes}
 		snapshot.Targets[ref] = sample
 		snapshot.Total.CPU += percent
-		snapshot.Total.MemBytes += mem
+		snapshot.Total.MemBytes += used.memBytes
 	}
 
 	s.prevCPU = nextCPU
@@ -79,40 +88,28 @@ func (s *processSampler) Sample(ctx context.Context) Snapshot {
 	return snapshot
 }
 
-func subtreeUsage(ctx context.Context, pid int32) (uint64, float64, bool) {
-	root, err := process.NewProcessWithContext(ctx, pid)
-	if err != nil {
-		return 0, 0, false
+func processTreeUsage(ctx context.Context, roots []int32) map[int32]processUsage {
+	usage := make(map[int32]processUsage, len(roots))
+	if len(roots) == 0 {
+		return usage
 	}
-
-	var mem uint64
-	var cpuSeconds float64
-	seen := make(map[int32]struct{})
-
-	var walk func(p *process.Process)
-	walk = func(p *process.Process) {
-		if p == nil {
-			return
+	parents, children := rpmexec.ProcessTree(ctx)
+	for _, root := range roots {
+		if _, running := parents[int(root)]; !running {
+			continue
 		}
-		if _, ok := seen[p.Pid]; ok {
-			return
+		var used processUsage
+		for tree := []int{int(root)}; len(tree) > 0; {
+			current := &process.Process{Pid: int32(tree[0])}
+			tree = append(tree[1:], children[tree[0]]...)
+			if info, err := current.MemoryInfoWithContext(ctx); err == nil && info != nil {
+				used.memBytes += info.RSS
+			}
+			if times, err := current.TimesWithContext(ctx); err == nil && times != nil {
+				used.cpuSeconds += times.User + times.System
+			}
 		}
-		seen[p.Pid] = struct{}{}
-		if info, err := p.MemoryInfoWithContext(ctx); err == nil && info != nil {
-			mem += info.RSS
-		}
-		if times, err := p.TimesWithContext(ctx); err == nil && times != nil {
-			cpuSeconds += times.User + times.System
-		}
-		children, err := p.ChildrenWithContext(ctx)
-		if err != nil {
-			return
-		}
-		for _, child := range children {
-			walk(child)
-		}
+		usage[root] = used
 	}
-	walk(root)
-
-	return mem, cpuSeconds, true
+	return usage
 }

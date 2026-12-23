@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,8 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	rootconfig "github.com/vcwx/rpm/config"
-	"github.com/vcwx/rpm/environments/generator"
 	envruntime "github.com/vcwx/rpm/environments/runtime"
+	"github.com/vcwx/rpm/glob"
 )
 
 func TestLoadPlanResolvesRequiredDependenciesFromConfigRefs(t *testing.T) {
@@ -43,8 +44,7 @@ targets:
     cmd: echo serve
 `), 0644))
 	repo := rootconfig.NewConfigWithRepoFile(filepath.Join(repoRoot, "repo.yml"))
-	require.NoError(t, os.MkdirAll(filepath.Dir(generator.CachePath(repo, "local")), 0755))
-	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(generator.CachePath(repo, "local")), "config.yml"), []byte(`
+	writeBlueprint(t, repoRoot, `
 version: 1
 name: local
 before:
@@ -53,16 +53,10 @@ targets:
   - ref: api:serve
 dependencies:
   enabled: true
-`), 0644))
-	require.NoError(t, os.WriteFile(generator.CachePath(repo, "local"), []byte(`
-rpm_environment(name = "local", live_reload = {"enabled": True, "debounce": "100ms"}, variables = {})
-rpm_before_target(ref = "api:migrate", config = "api/rpm.yml")
-rpm_target(ref = "api:serve", config = "api/rpm.yml", env = {}, reload = True)
-rpm_run(order = ["api:migrate", "api:serve"])
-`), 0644))
+`)
 	action := NewEnvAction(repo, nil, nil)
 
-	plan, err := action.loadPlan(context.Background(), "local")
+	plan, err := action.loadPlan("local")
 
 	require.NoError(t, err)
 	require.Len(t, plan.Dependencies, 1)
@@ -94,14 +88,15 @@ targets:
       index: 10
 `), 0644))
 	repo := rootconfig.NewConfigWithRepoFile(filepath.Join(repoRoot, "repo.yml"))
-	require.NoError(t, os.MkdirAll(filepath.Dir(generator.CachePath(repo, "local")), 0755))
-	require.NoError(t, os.WriteFile(generator.CachePath(repo, "local"), []byte(`
-rpm_environment(name = "local", live_reload = {"enabled": True, "debounce": "100ms"}, variables = {})
-rpm_before_target(ref = "api:migrate", config = "api/rpm.yml")
-rpm_target(ref = "api:alpha", config = "api/rpm.yml", env = {}, reload = True)
-rpm_target(ref = "api:zed", config = "api/rpm.yml", env = {}, reload = True)
-rpm_run(order = ["api:zed", "api:migrate", "api:alpha"])
-`), 0644))
+	writeBlueprint(t, repoRoot, `
+version: 1
+name: local
+before:
+  - api:migrate
+targets:
+  - ref: api:zed
+  - ref: api:alpha
+`)
 	var out bytes.Buffer
 	var errOut bytes.Buffer
 	action := NewEnvAction(repo, &out, &errOut)
@@ -115,34 +110,6 @@ rpm_run(order = ["api:zed", "api:migrate", "api:alpha"])
 
 	require.NoError(t, err, errOut.String())
 	assert.Equal(t, []string{"api:migrate", "api:alpha", "api:zed"}, processStartedRefs(t, out.String()))
-}
-
-func TestEnvUpRetainsInlineRunOrder(t *testing.T) {
-	repoRoot := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(repoRoot, "repo.yml"), []byte("project:\n  name: test-project\nshell: /bin/sh\n"), 0644))
-	require.NoError(t, os.MkdirAll(filepath.Join(repoRoot, "api"), 0755))
-	require.NoError(t, os.WriteFile(filepath.Join(repoRoot, "zed-ready"), []byte{}, 0644))
-	repo := rootconfig.NewConfigWithRepoFile(filepath.Join(repoRoot, "repo.yml"))
-	require.NoError(t, os.MkdirAll(filepath.Dir(generator.CachePath(repo, "local")), 0755))
-	require.NoError(t, os.WriteFile(generator.CachePath(repo, "local"), []byte(`
-rpm_environment(name = "local", live_reload = {"enabled": True, "debounce": "100ms"}, variables = {})
-rpm_target(ref = "api:alpha", command = "echo alpha", workdir = "${REPO_ROOT}/api", env = {}, reload = True)
-rpm_target(ref = "api:zed", command = "echo zed", workdir = "${REPO_ROOT}/api", readiness_cmd = "test -f ${REPO_ROOT}/zed-ready", env = {}, reload = True)
-rpm_run(order = ["api:zed", "api:alpha"])
-`), 0644))
-	var out bytes.Buffer
-	var errOut bytes.Buffer
-	action := NewEnvAction(repo, &out, &errOut)
-
-	err := action.Up(context.Background(), EnvUpOptions{
-		Blueprint:      "local",
-		NoDeps:         true,
-		NoReload:       true,
-		NonInteractive: true,
-	})
-
-	require.NoError(t, err, errOut.String())
-	assert.Equal(t, []string{"api:zed", "api:alpha"}, processStartedRefs(t, out.String()))
 }
 
 func TestLoadPlanResolvesDepTargetsFromConfigRefs(t *testing.T) {
@@ -164,22 +131,15 @@ targets:
       - :app_build
 `), 0644))
 	repo := rootconfig.NewConfigWithRepoFile(filepath.Join(repoRoot, "repo.yml"))
-	require.NoError(t, os.MkdirAll(filepath.Dir(generator.CachePath(repo, "local")), 0755))
-	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(generator.CachePath(repo, "local")), "config.yml"), []byte(`
+	writeBlueprint(t, repoRoot, `
 version: 1
 name: local
 targets:
   - ref: api:app_serve
-`), 0644))
-	require.NoError(t, os.WriteFile(generator.CachePath(repo, "local"), []byte(`
-rpm_environment(name = "local", live_reload = {"enabled": True, "debounce": "100ms"}, variables = {})
-rpm_dep_target(ref = "api:app_build", config = "api/rpm.yml")
-rpm_target(ref = "api:app_serve", config = "api/rpm.yml", env = {}, reload = True)
-rpm_run(order = ["api:app_build", "api:app_serve"])
-`), 0644))
+`)
 	action := NewEnvAction(repo, nil, nil)
 
-	plan, err := action.loadPlan(context.Background(), "local")
+	plan, err := action.loadPlan("local")
 
 	require.NoError(t, err)
 	require.Len(t, plan.DepTargets, 1)
@@ -217,18 +177,20 @@ env:
         - REDIS_PORT=6379
 `), 0644))
 	repo := rootconfig.NewConfigWithRepoFile(filepath.Join(repoRoot, "repo.yml"))
-	require.NoError(t, os.MkdirAll(filepath.Dir(generator.CachePath(repo, "local")), 0755))
-	require.NoError(t, os.WriteFile(generator.CachePath(repo, "local"), []byte(`
-rpm_environment(name = "local", live_reload = {"enabled": True, "debounce": "100ms"}, variables = {})
-rpm_dependency(ref = "mongodb", config = "repo.yml")
-rpm_dependency(ref = "postgres", config = "repo.yml")
-rpm_dependency(ref = "rabbitmq", config = "repo.yml")
-rpm_dependency(ref = "redis", config = "repo.yml")
-rpm_run(order = ["mongodb", "postgres", "rabbitmq", "redis"])
-`), 0644))
+	writeBlueprint(t, repoRoot, `
+version: 1
+name: local
+dependencies:
+  enabled: true
+  include:
+    - redis
+    - postgres
+    - mongodb
+    - rabbitmq
+`)
 	action := NewEnvAction(repo, nil, nil)
 
-	plan, err := action.loadPlan(context.Background(), "local")
+	plan, err := action.loadPlan("local")
 
 	require.NoError(t, err)
 	require.Len(t, plan.Dependencies, 4)
@@ -248,6 +210,36 @@ rpm_run(order = ["mongodb", "postgres", "rabbitmq", "redis"])
 	assert.Equal(t, []string{"mongodb", "postgres", "rabbitmq", "redis"}, plan.RunOrder)
 }
 
+func TestEnvUpExpandsRepoRootInBlueprintValues(t *testing.T) {
+	repoRoot := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(repoRoot, "repo.yml"), []byte("project:\n  name: test-project\nshell: /bin/sh\n"), 0644))
+	require.NoError(t, os.MkdirAll(filepath.Join(repoRoot, "api"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(repoRoot, "api", "rpm.yml"), []byte(`
+name: api
+targets:
+  - name: serve
+    cmd: echo "$DATA_DIR,$CACHE_DIR"
+`), 0644))
+	repo := rootconfig.NewConfigWithRepoFile(filepath.Join(repoRoot, "repo.yml"))
+	writeBlueprint(t, repoRoot, `
+version: 1
+name: local
+variables:
+  DATA_DIR: ${REPO_ROOT}/data
+targets:
+  - ref: api:serve
+    env:
+      CACHE_DIR: ${REPO_ROOT}/cache
+`)
+	var out bytes.Buffer
+	action := NewEnvAction(repo, &out, &out)
+
+	err := action.Up(context.Background(), EnvUpOptions{Blueprint: "local", NoReload: true, NonInteractive: true})
+
+	require.NoError(t, err, out.String())
+	assert.Contains(t, out.String(), filepath.Join(repoRoot, "data")+","+filepath.Join(repoRoot, "cache"))
+}
+
 func TestControlSenderStopInvokesRuntimeStop(t *testing.T) {
 	actions := make(chan envruntime.ControlAction, 1)
 	calls := 0
@@ -264,6 +256,13 @@ func TestControlSenderStopInvokesRuntimeStop(t *testing.T) {
 	assert.Empty(t, actions)
 }
 
+func writeBlueprint(t *testing.T, repoRoot string, content string) {
+	t.Helper()
+	dir := filepath.Join(repoRoot, ".rpm", "envs", "local")
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yml"), []byte(content), 0644))
+}
+
 func processStartedRefs(t *testing.T, output string) []string {
 	t.Helper()
 	refs := []string{}
@@ -278,4 +277,41 @@ func processStartedRefs(t *testing.T, output string) []string {
 		}
 	}
 	return refs
+}
+
+func TestLoadPlanKeepsSpecialCharactersOfRepositoryPathInWatches(t *testing.T) {
+	repoRoot := filepath.Join(t.TempDir(), "p[wip]{x}")
+	require.NoError(t, os.MkdirAll(repoRoot, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(repoRoot, "repo.yml"), []byte("project:\n  name: test-project\n"), 0644))
+	require.NoError(t, os.MkdirAll(filepath.Join(repoRoot, "api"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(repoRoot, "api", "rpm.yml"), []byte(`
+name: api
+targets:
+  - name: serve
+    in:
+      - //shared/**/*.go
+    cmd: echo serve
+    config:
+      ignore:
+        - //shared/dist
+`), 0644))
+	repo := rootconfig.NewConfigWithRepoFile(filepath.Join(repoRoot, "repo.yml"))
+	writeBlueprint(t, repoRoot, `
+version: 1
+name: local
+targets:
+  - ref: api:serve
+`)
+
+	plan, err := NewEnvAction(repo, nil, nil).loadPlan("local")
+
+	require.NoError(t, err)
+	selected := func(patterns []string, path string) bool {
+		return slices.ContainsFunc(patterns, func(pattern string) bool {
+			return glob.MatchTree(pattern, filepath.Join(repoRoot, path))
+		})
+	}
+	require.Len(t, plan.Watches, 1)
+	assert.True(t, selected(plan.Watches[0].Roots, "shared/a/main.go"))
+	assert.True(t, selected(plan.Watches[0].Ignore, "shared/dist/main.go"))
 }

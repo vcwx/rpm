@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	envruntime "github.com/vcwx/rpm/environments/runtime"
-	envstarlark "github.com/vcwx/rpm/environments/starlark"
+	"github.com/vcwx/rpm/reload"
 )
 
 func TestUpHonorsNoDepsAndNoReload(t *testing.T) {
@@ -117,7 +117,7 @@ func TestUpRunsReadinessBetweenOrderedTargets(t *testing.T) {
 	readiness := &fakeReadinessRunner{order: &order}
 	events := &eventRecorder{order: &order}
 	plan := testPlan()
-	plan.Targets = []envstarlark.TargetProcess{
+	plan.Targets = []envruntime.TargetProcess{
 		{Ref: "api:first", Command: "first", ReadinessCmd: "check first"},
 		{Ref: "api:second", Command: "second", ReadinessCmd: " \t\n"},
 		{Ref: "api:third", Command: "third", ReadinessCmd: "check third"},
@@ -186,7 +186,7 @@ func TestUpReadinessFailureStopsTargetAndBlocksLaterTargets(t *testing.T) {
 	deps := &fakeDependencyRunner{}
 	events := &eventRecorder{}
 	plan := testPlan()
-	plan.Targets = []envstarlark.TargetProcess{
+	plan.Targets = []envruntime.TargetProcess{
 		{Ref: "api:first", Command: "first"},
 		{Ref: "api:second", Command: "second", ReadinessCmd: "check second"},
 		{Ref: "api:third", Command: "third"},
@@ -224,7 +224,7 @@ func TestInteractiveReadinessFailureHaltsInitialTargetsUntilQuit(t *testing.T) {
 	processes := &fakeProcessRunner{block: true}
 	readiness := &fakeReadinessRunner{errs: map[string]error{"api:second": assert.AnError}}
 	plan := testPlan()
-	plan.Targets = []envstarlark.TargetProcess{
+	plan.Targets = []envruntime.TargetProcess{
 		{Ref: "api:first", Command: "first"},
 		{Ref: "api:second", Command: "second", ReadinessCmd: "check second"},
 		{Ref: "api:third", Command: "third"},
@@ -355,7 +355,7 @@ func TestRunnerStopDuringBeforeTargetStartSuppressesFailureAndLaterStarts(t *tes
 	events := &eventRecorder{}
 	plan := testPlan()
 	plan.Dependencies = nil
-	plan.BeforeTargets = []envstarlark.TargetProcess{
+	plan.BeforeTargets = []envruntime.TargetProcess{
 		{Ref: "api:first", Command: "first"},
 		{Ref: "api:second", Command: "second"},
 	}
@@ -389,7 +389,7 @@ func TestRunnerStopDuringBeforeTargetExecutionUsesLiveCleanupContext(t *testing.
 	events := &eventRecorder{}
 	plan := testPlan()
 	plan.Dependencies = nil
-	plan.BeforeTargets = []envstarlark.TargetProcess{
+	plan.BeforeTargets = []envruntime.TargetProcess{
 		{Ref: "api:first", Command: "first"},
 		{Ref: "api:second", Command: "second"},
 	}
@@ -424,7 +424,7 @@ func TestUpReturnsRuntimeFailureWithoutWaitingForUnrelatedProcess(t *testing.T) 
 		waitErrs:  map[string]error{"worker:run": assert.AnError},
 	}
 	plan := testPlan()
-	plan.Targets = append(plan.Targets, envstarlark.TargetProcess{
+	plan.Targets = append(plan.Targets, envruntime.TargetProcess{
 		Ref:        "worker:run",
 		Command:    "exit 1",
 		WorkingDir: "/repo/worker",
@@ -446,7 +446,7 @@ func TestUpRunsBeforeTargetsAfterDependenciesBeforeTargets(t *testing.T) {
 	processes := &fakeProcessRunner{order: &order}
 	deps := &fakeDependencyRunner{order: &order, env: map[string]string{"POSTGRES_PORT": "49152"}}
 	plan := testPlan()
-	plan.BeforeTargets = []envstarlark.TargetProcess{
+	plan.BeforeTargets = []envruntime.TargetProcess{
 		{Ref: "api:migrate", Command: "echo migrate", WorkingDir: "/repo/api"},
 		{Ref: "api:seed", Command: "echo seed", WorkingDir: "/repo/api"},
 	}
@@ -479,10 +479,10 @@ func TestUpRunsDepTargetsAfterBeforeTargetsBeforeTargets(t *testing.T) {
 	deps := &fakeDependencyRunner{order: &order, env: map[string]string{"POSTGRES_PORT": "49152"}}
 	events := &eventRecorder{}
 	plan := testPlan()
-	plan.BeforeTargets = []envstarlark.TargetProcess{
+	plan.BeforeTargets = []envruntime.TargetProcess{
 		{Ref: "api:migrate", Command: "echo migrate", WorkingDir: "/repo/api"},
 	}
-	plan.DepTargets = []envstarlark.TargetProcess{
+	plan.DepTargets = []envruntime.TargetProcess{
 		{Ref: "api:codegen", Command: "echo codegen", WorkingDir: "/repo/api"},
 		{Ref: "api:app_build", Command: "echo build", WorkingDir: "/repo/api"},
 	}
@@ -524,7 +524,7 @@ func TestUpStopsDependenciesWhenDepTargetFailsNonInteractive(t *testing.T) {
 	deps := &fakeDependencyRunner{order: &order}
 	events := &eventRecorder{}
 	plan := testPlan()
-	plan.DepTargets = []envstarlark.TargetProcess{
+	plan.DepTargets = []envruntime.TargetProcess{
 		{Ref: "api:app_build", Command: "exit 1", WorkingDir: "/repo/api"},
 	}
 	runner := envruntime.NewRunner(envruntime.Options{
@@ -708,7 +708,7 @@ func TestUpDependencyEnvOverridesSubstitutedDotenvValue(t *testing.T) {
 func TestUpDependencyEnvOverridesBeforeTargetEnvInNormalizedPlan(t *testing.T) {
 	processes := &fakeProcessRunner{}
 	plan := testPlan()
-	plan.BeforeTargets = []envstarlark.TargetProcess{{
+	plan.BeforeTargets = []envruntime.TargetProcess{{
 		Ref:        "api:migrate",
 		Command:    "echo migrate",
 		WorkingDir: "/repo/api",
@@ -736,7 +736,7 @@ func TestUpDependencyEnvOverridesBeforeTargetEnvInNormalizedPlan(t *testing.T) {
 func TestUpSubstitutesDependencyEnvInBeforeTargetDotenvValues(t *testing.T) {
 	processes := &fakeProcessRunner{}
 	plan := testPlan()
-	plan.BeforeTargets = []envstarlark.TargetProcess{{
+	plan.BeforeTargets = []envruntime.TargetProcess{{
 		Ref:        "api:migrate",
 		Command:    "echo migrate",
 		WorkingDir: "/repo/api",
@@ -765,14 +765,14 @@ func TestUpSubstitutesDependencyEnvInBeforeTargetDotenvFiles(t *testing.T) {
 	require.NoError(t, os.WriteFile(envFile, []byte("MONGODB_URI=mongodb://localhost:${MONGODB_PORT}/mydb\n"), 0644))
 	events := &eventRecorder{}
 	plan := testPlan()
-	plan.BeforeTargets = []envstarlark.TargetProcess{{
+	plan.BeforeTargets = []envruntime.TargetProcess{{
 		Ref:         "api:migrate",
 		Command:     `printf '%s\n' "$MONGODB_URI"`,
 		WorkingDir:  workDir,
 		DotenvFiles: []string{envFile},
 	}}
-	plan.Targets = []envstarlark.TargetProcess{}
-	plan.Watches = []envstarlark.Watch{}
+	plan.Targets = []envruntime.TargetProcess{}
+	plan.Watches = []envruntime.Watch{}
 	runner := envruntime.NewRunner(envruntime.Options{
 		ProcessRunner: envruntime.NewShellProcessRunner("/bin/sh", &bytes.Buffer{}, &bytes.Buffer{}),
 		DependencyRunner: &fakeDependencyRunner{
@@ -844,14 +844,14 @@ func TestUpShellBeforeTargetUsesDynamicDependencyEnv(t *testing.T) {
 	out := &bytes.Buffer{}
 	events := &eventRecorder{}
 	plan := testPlan()
-	plan.BeforeTargets = []envstarlark.TargetProcess{{
+	plan.BeforeTargets = []envruntime.TargetProcess{{
 		Ref:        "api:migrate",
 		Command:    `printf '%s\n' "$MONGODB_PORT"`,
 		WorkingDir: t.TempDir(),
 		Env:        map[string]string{"MONGODB_PORT": "27017"},
 	}}
-	plan.Targets = []envstarlark.TargetProcess{}
-	plan.Watches = []envstarlark.Watch{}
+	plan.Targets = []envruntime.TargetProcess{}
+	plan.Watches = []envruntime.Watch{}
 	runner := envruntime.NewRunner(envruntime.Options{
 		ProcessRunner: envruntime.NewShellProcessRunner("/bin/sh", out, &bytes.Buffer{}),
 		DependencyRunner: &fakeDependencyRunner{
@@ -870,7 +870,7 @@ func TestUpShellBeforeTargetUsesDynamicDependencyEnv(t *testing.T) {
 func TestNoDepsDoesNotOverrideStaticPortEnv(t *testing.T) {
 	processes := &fakeProcessRunner{}
 	plan := testPlan()
-	plan.BeforeTargets = []envstarlark.TargetProcess{{
+	plan.BeforeTargets = []envruntime.TargetProcess{{
 		Ref:        "api:migrate",
 		Command:    "echo migrate",
 		WorkingDir: "/repo/api",
@@ -896,7 +896,7 @@ func TestShellProcessRunnerUsesFinalEnvMap(t *testing.T) {
 	events := &eventRecorder{}
 	runner := envruntime.NewShellProcessRunner("/bin/sh", &bytes.Buffer{}, &bytes.Buffer{})
 
-	process, err := runner.Start(context.Background(), envstarlark.TargetProcess{
+	process, err := runner.Start(context.Background(), envruntime.TargetProcess{
 		Ref:        "api:serve",
 		Command:    `printf '%s\n' "$MONGODB_PORT"`,
 		WorkingDir: t.TempDir(),
@@ -917,7 +917,7 @@ func TestUpStopsDependenciesWhenBeforeTargetFailsNonInteractive(t *testing.T) {
 	deps := &fakeDependencyRunner{order: &order}
 	events := &eventRecorder{}
 	plan := testPlan()
-	plan.BeforeTargets = []envstarlark.TargetProcess{
+	plan.BeforeTargets = []envruntime.TargetProcess{
 		{Ref: "api:migrate", Command: "exit 1", WorkingDir: "/repo/api"},
 	}
 	runner := envruntime.NewRunner(envruntime.Options{
@@ -940,7 +940,7 @@ func TestUpDependencyStartupFailurePreventsBeforeTargets(t *testing.T) {
 	processes := &fakeProcessRunner{}
 	deps := &fakeDependencyRunner{upErr: assert.AnError}
 	plan := testPlan()
-	plan.BeforeTargets = []envstarlark.TargetProcess{
+	plan.BeforeTargets = []envruntime.TargetProcess{
 		{Ref: "api:migrate", Command: "echo migrate", WorkingDir: "/repo/api"},
 	}
 	runner := envruntime.NewRunner(envruntime.Options{
@@ -961,7 +961,7 @@ func TestUpScopedDependencyStartupFailureMarksOnlyFailingDependency(t *testing.T
 	events := &eventRecorder{}
 	deps := &fakeDependencyRunner{upErr: envruntime.NewDependencyError("mongodb", assert.AnError)}
 	plan := testPlan()
-	plan.Dependencies = []envstarlark.Dependency{
+	plan.Dependencies = []envruntime.Dependency{
 		{Ref: "mongodb", Name: "mongodb", Image: "mongo:8.0.23-noble"},
 		{Ref: "postgres", Name: "postgres", Image: "postgres:16"},
 		{Ref: "rabbitmq", Name: "rabbitmq", Image: "rabbitmq:4.1.3"},
@@ -989,7 +989,7 @@ func TestUpUnscopedDependencyStartupFailureMarksAggregateDependency(t *testing.T
 	events := &eventRecorder{}
 	deps := &fakeDependencyRunner{upErr: assert.AnError}
 	plan := testPlan()
-	plan.Dependencies = []envstarlark.Dependency{
+	plan.Dependencies = []envruntime.Dependency{
 		{Ref: "mongodb", Name: "mongodb", Image: "mongo:8.0.23-noble"},
 		{Ref: "postgres", Name: "postgres", Image: "postgres:16"},
 	}
@@ -1015,7 +1015,7 @@ func TestNoDepsStillRunsBeforeTargetsBeforeTargets(t *testing.T) {
 	processes := &fakeProcessRunner{order: &order}
 	deps := &fakeDependencyRunner{order: &order}
 	plan := testPlan()
-	plan.BeforeTargets = []envstarlark.TargetProcess{
+	plan.BeforeTargets = []envruntime.TargetProcess{
 		{Ref: "api:migrate", Command: "echo migrate", WorkingDir: "/repo/api"},
 	}
 	runner := envruntime.NewRunner(envruntime.Options{
@@ -1037,7 +1037,7 @@ func TestUpDeclaresRuntimeUnitsBeforeDependencyStartup(t *testing.T) {
 	events := &eventRecorder{order: &order}
 	deps := &fakeDependencyRunner{order: &order}
 	plan := testPlan()
-	plan.BeforeTargets = []envstarlark.TargetProcess{{Ref: "api:migrate", Command: "echo migrate", WorkingDir: "/repo/api"}}
+	plan.BeforeTargets = []envruntime.TargetProcess{{Ref: "api:migrate", Command: "echo migrate", WorkingDir: "/repo/api"}}
 	runner := envruntime.NewRunner(envruntime.Options{
 		ProcessRunner:    &fakeProcessRunner{},
 		DependencyRunner: deps,
@@ -1060,7 +1060,7 @@ func TestInteractiveMainTargetFailureKeepsOtherTargetsRunningUntilQuit(t *testin
 		waitErrs:  map[string]error{"worker:run": assert.AnError},
 	}
 	plan := testPlan()
-	plan.Targets = append(plan.Targets, envstarlark.TargetProcess{
+	plan.Targets = append(plan.Targets, envruntime.TargetProcess{
 		Ref:        "worker:run",
 		Command:    "exit 1",
 		WorkingDir: "/repo/worker",
@@ -1094,7 +1094,7 @@ func TestRestartAndRestartAllDoNotRunReadinessAgain(t *testing.T) {
 	processes := &fakeProcessRunner{block: true}
 	readiness := &fakeReadinessRunner{}
 	plan := testPlan()
-	plan.Targets = []envstarlark.TargetProcess{
+	plan.Targets = []envruntime.TargetProcess{
 		{Ref: "api:first", Command: "first", ReadinessCmd: "check first"},
 		{Ref: "api:second", Command: "second", ReadinessCmd: "check second"},
 	}
@@ -1259,16 +1259,16 @@ func TestRunnerStopStopsRunningEnvironment(t *testing.T) {
 	assert.Equal(t, 1, processes.stopCount("api:serve"))
 }
 
-func testPlan() *envstarlark.RuntimePlan {
-	return &envstarlark.RuntimePlan{
-		Environment: envstarlark.Environment{
+func testPlan() *envruntime.Plan {
+	return &envruntime.Plan{
+		Environment: envruntime.Environment{
 			Name:       "local",
-			LiveReload: envstarlark.ReloadPolicy{Enabled: true, Debounce: "10ms"},
+			LiveReload: envruntime.ReloadPolicy{Enabled: true, Debounce: "10ms"},
 		},
-		Dependencies: []envstarlark.Dependency{
+		Dependencies: []envruntime.Dependency{
 			{Ref: "postgres", Name: "postgres", Image: "postgres:16"},
 		},
-		Targets: []envstarlark.TargetProcess{
+		Targets: []envruntime.TargetProcess{
 			{
 				Ref:        "api:serve",
 				Command:    "echo ok",
@@ -1277,7 +1277,7 @@ func testPlan() *envstarlark.RuntimePlan {
 				Reload:     true,
 			},
 		},
-		Watches: []envstarlark.Watch{
+		Watches: []envruntime.Watch{
 			{Target: "api:serve", Roots: []string{"/repo/api"}, Reload: true, Enabled: true},
 		},
 		RunOrder: []string{"postgres", "api:serve"},
@@ -1286,7 +1286,7 @@ func testPlan() *envstarlark.RuntimePlan {
 
 type fakeProcessRunner struct {
 	mu          sync.Mutex
-	started     []envstarlark.TargetProcess
+	started     []envruntime.TargetProcess
 	stopped     map[string]int
 	stopCtxErrs map[string][]error
 	startErr    error
@@ -1296,7 +1296,7 @@ type fakeProcessRunner struct {
 	order       *[]string
 }
 
-func (r *fakeProcessRunner) Start(ctx context.Context, target envstarlark.TargetProcess, sink envruntime.EventSink) (envruntime.Process, error) {
+func (r *fakeProcessRunner) Start(ctx context.Context, target envruntime.TargetProcess, sink envruntime.EventSink) (envruntime.Process, error) {
 	if r.startErr != nil {
 		return nil, r.startErr
 	}
@@ -1345,12 +1345,12 @@ func (r *fakeProcessRunner) stopContextErrs(ref string) []error {
 
 type fakeReadinessRunner struct {
 	mu      sync.Mutex
-	targets []envstarlark.TargetProcess
+	targets []envruntime.TargetProcess
 	errs    map[string]error
 	order   *[]string
 }
 
-func (r *fakeReadinessRunner) Run(_ context.Context, target envstarlark.TargetProcess, _ envruntime.EventSink) error {
+func (r *fakeReadinessRunner) Run(_ context.Context, target envruntime.TargetProcess, _ envruntime.EventSink) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.targets = append(r.targets, target)
@@ -1369,17 +1369,17 @@ func (r *fakeReadinessRunner) refs() []string {
 	return refs
 }
 
-func (r *fakeReadinessRunner) targetsSnapshot() []envstarlark.TargetProcess {
+func (r *fakeReadinessRunner) targetsSnapshot() []envruntime.TargetProcess {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]envstarlark.TargetProcess{}, r.targets...)
+	return append([]envruntime.TargetProcess{}, r.targets...)
 }
 
 type blockingReadinessRunner struct {
 	started chan struct{}
 }
 
-func (r *blockingReadinessRunner) Run(ctx context.Context, _ envstarlark.TargetProcess, _ envruntime.EventSink) error {
+func (r *blockingReadinessRunner) Run(ctx context.Context, _ envruntime.TargetProcess, _ envruntime.EventSink) error {
 	close(r.started)
 	<-ctx.Done()
 	return ctx.Err()
@@ -1392,7 +1392,7 @@ type blockingDependencyStartup struct {
 	downCtxErr  error
 }
 
-func (r *blockingDependencyStartup) Up(ctx context.Context, _ string, _ *envstarlark.RuntimePlan) (envruntime.DependencyStartup, error) {
+func (r *blockingDependencyStartup) Up(ctx context.Context, _ string, _ *envruntime.Plan) (envruntime.DependencyStartup, error) {
 	close(r.started)
 	<-ctx.Done()
 	if r.returnError {
@@ -1401,7 +1401,7 @@ func (r *blockingDependencyStartup) Up(ctx context.Context, _ string, _ *envstar
 	return envruntime.DependencyStartup{}, nil
 }
 
-func (r *blockingDependencyStartup) Down(ctx context.Context, _ string, _ *envstarlark.RuntimePlan) error {
+func (r *blockingDependencyStartup) Down(ctx context.Context, _ string, _ *envruntime.Plan) error {
 	r.downCalls++
 	r.downCtxErr = ctx.Err()
 	return nil
@@ -1413,7 +1413,7 @@ type blockingProcessStart struct {
 	refs    []string
 }
 
-func (r *blockingProcessStart) Start(ctx context.Context, target envstarlark.TargetProcess, _ envruntime.EventSink) (envruntime.Process, error) {
+func (r *blockingProcessStart) Start(ctx context.Context, target envruntime.TargetProcess, _ envruntime.EventSink) (envruntime.Process, error) {
 	r.mu.Lock()
 	r.refs = append(r.refs, target.Ref)
 	close(r.started)
@@ -1462,7 +1462,7 @@ type fakeDependencyRunner struct {
 	upErr      error
 }
 
-func (r *fakeDependencyRunner) Up(context.Context, string, *envstarlark.RuntimePlan) (envruntime.DependencyStartup, error) {
+func (r *fakeDependencyRunner) Up(context.Context, string, *envruntime.Plan) (envruntime.DependencyStartup, error) {
 	r.upCalls++
 	if r.order != nil {
 		*r.order = append(*r.order, "deps up")
@@ -1473,7 +1473,7 @@ func (r *fakeDependencyRunner) Up(context.Context, string, *envstarlark.RuntimeP
 	return envruntime.DependencyStartup{Env: r.env}, nil
 }
 
-func (r *fakeDependencyRunner) Down(ctx context.Context, _ string, _ *envstarlark.RuntimePlan) error {
+func (r *fakeDependencyRunner) Down(ctx context.Context, _ string, _ *envruntime.Plan) error {
 	r.downCalls++
 	r.downCtxErr = ctx.Err()
 	if r.order != nil {
@@ -1484,14 +1484,14 @@ func (r *fakeDependencyRunner) Down(ctx context.Context, _ string, _ *envstarlar
 
 type fakeWatcher struct {
 	calls    int
-	watches  []envstarlark.Watch
+	watches  []envruntime.Watch
 	debounce time.Duration
 	trigger  bool
 	block    bool
 	ready    chan struct{}
 }
 
-func (w *fakeWatcher) Watch(ctx context.Context, watches []envstarlark.Watch, debounce time.Duration, onChange func(target string, path string)) error {
+func (w *fakeWatcher) Watch(ctx context.Context, watches []envruntime.Watch, debounce time.Duration, onChange func(reload.Change)) error {
 	w.calls++
 	w.watches = append(w.watches, watches...)
 	w.debounce = debounce
@@ -1499,7 +1499,7 @@ func (w *fakeWatcher) Watch(ctx context.Context, watches []envstarlark.Watch, de
 		close(w.ready)
 	}
 	if w.trigger {
-		onChange(watches[0].Target, fmt.Sprintf("%s/main.go", watches[0].Roots[0]))
+		onChange(reload.Change{Ref: watches[0].Target, Path: fmt.Sprintf("%s/main.go", watches[0].Roots[0]), Received: time.Now()})
 	}
 	if w.block {
 		<-ctx.Done()

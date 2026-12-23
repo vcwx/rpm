@@ -86,6 +86,10 @@ func DevCmd() *cli.Command {
 
 			log.Info("dev stopped", logger.Duration("duration", result.Duration))
 
+			if len(result.Failed) > 0 {
+				return cli.Exit("dev failed", 1)
+			}
+
 			return nil
 		},
 	}

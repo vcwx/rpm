@@ -11,15 +11,18 @@ import (
 )
 
 func runTargetCommand(ctx context.Context, cfg *config.Config, target *models.Target, out io.Writer) error {
-	bundle := cfg.Bundles()[target.BundleName]
+	return exec.RunCommand(ctx, target.Cmd, shellOptions(cfg, target, out, out))
+}
 
-	return exec.RunCommand(ctx, target.Cmd, &exec.ShellOptions{
+func shellOptions(cfg *config.Config, target *models.Target, stdout, stderr io.Writer) *exec.ShellOptions {
+	return &exec.ShellOptions{
 		WorkDir: exec.ResolveWorkDir(cfg.RepoRoot(), target),
-		Env:     exec.ComposeEnv(cfg.RepoRoot(), cfg.Repo(), bundle, target),
+		Env:     exec.ComposeEnv(cfg.RepoRoot(), cfg.Repo(), cfg.Bundles()[target.BundleName], target),
 		Shell:   cfg.Repo().Shell,
-		Stdout:  out,
-		Stderr:  out,
-	})
+		Stop:    cfg.Repo().Stop,
+		Stdout:  stdout,
+		Stderr:  stderr,
+	}
 }
 
 func logTargetPlan(log logger.Logger, cfg *config.Config, target *models.Target) {

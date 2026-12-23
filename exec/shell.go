@@ -5,12 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
-	"time"
 
+	"github.com/vcwx/rpm/config"
 	"github.com/vcwx/rpm/models"
 	"github.com/vcwx/rpm/pathsafe"
 )
@@ -19,43 +17,17 @@ type ShellOptions struct {
 	WorkDir string
 	Env     []string
 	Shell   string
+	Stop    config.StopConfig
 	Stdout  io.Writer
 	Stderr  io.Writer
-	Timeout time.Duration
 }
 
 func RunCommand(ctx context.Context, cmdStr string, opts *ShellOptions) error {
-	if opts.Shell == "" {
-		opts.Shell = "/usr/bin/env bash"
+	process, err := StartForegroundProcess(ctx, cmdStr, opts)
+	if err != nil {
+		return err
 	}
-
-	if opts.Stdout == nil {
-		opts.Stdout = os.Stdout
-	}
-	if opts.Stderr == nil {
-		opts.Stderr = os.Stderr
-	}
-
-	if opts.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
-		defer cancel()
-	}
-
-	shellParts := strings.Fields(opts.Shell)
-	if len(shellParts) == 0 {
-		shellParts = []string{"/bin/sh"}
-	}
-	args := append([]string{}, shellParts[1:]...)
-	args = append(args, "-c", cmdStr)
-
-	cmd := exec.CommandContext(ctx, shellParts[0], args...)
-	cmd.Env = opts.Env
-	cmd.Dir = opts.WorkDir
-	cmd.Stdout = opts.Stdout
-	cmd.Stderr = opts.Stderr
-
-	if err := cmd.Run(); err != nil {
+	if err = process.Wait(); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -66,10 +38,6 @@ func RunCommand(ctx context.Context, cmdStr string, opts *ShellOptions) error {
 		return err
 	}
 	return nil
-}
-
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
 }
 
 func ResolveWorkDir(repoRoot string, target *models.Target) string {

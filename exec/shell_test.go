@@ -79,57 +79,6 @@ func TestResolveWorkDir(t *testing.T) {
 	}
 }
 
-func TestShellQuote(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-	}{
-		{
-			name:     "simple string",
-			input:    "hello world",
-			expected: "'hello world'",
-		},
-		{
-			name:     "string with single quote",
-			input:    "it's working",
-			expected: "'it'\"'\"'s working'",
-		},
-		{
-			name:     "string with multiple single quotes",
-			input:    "it's Bob's code",
-			expected: "'it'\"'\"'s Bob'\"'\"'s code'",
-		},
-		{
-			name:     "empty string",
-			input:    "",
-			expected: "''",
-		},
-		{
-			name:     "string with special chars",
-			input:    "echo $HOME && rm -rf /",
-			expected: "'echo $HOME && rm -rf /'",
-		},
-		{
-			name:     "string with newlines",
-			input:    "line1\nline2",
-			expected: "'line1\nline2'",
-		},
-		{
-			name:     "string with double quotes",
-			input:    `say "hello"`,
-			expected: `'say "hello"'`,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := shellQuote(tt.input)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
 func TestDependencyFailedError(t *testing.T) {
 	tests := []struct {
 		name     string

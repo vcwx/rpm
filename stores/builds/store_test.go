@@ -261,7 +261,7 @@ func TestStore_ConcurrentSave(t *testing.T) {
 		}
 	}
 
-	leftovers, err := filepath.Glob(filepath.Join(tmpDir, "builds-*.json.tmp"))
+	leftovers, err := filepath.Glob(filepath.Join(tmpDir, ".rpm-*"))
 	require.NoError(t, err)
 	assert.Empty(t, leftovers, "no temp files should be left behind")
 

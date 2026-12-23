@@ -93,7 +93,7 @@ func TestBundleBuildCoordinator_DedupesConcurrentBuilds(t *testing.T) {
 	}
 
 	var buildCalls atomic.Int32
-	coordinator := newBundleBuildCoordinator(plans, func(ctx context.Context, bundleName string, targetIDs []string) error {
+	coordinator := newBundleBuildCoordinator(plans, func(ctx context.Context, targetIDs []string) error {
 		buildCalls.Add(1)
 		time.Sleep(100 * time.Millisecond)
 		return nil
@@ -142,7 +142,7 @@ func TestBundleBuildCoordinator_PropagatesSharedError(t *testing.T) {
 	expectedErr := errors.New("build failed")
 
 	var buildCalls atomic.Int32
-	coordinator := newBundleBuildCoordinator(plans, func(ctx context.Context, bundleName string, targetIDs []string) error {
+	coordinator := newBundleBuildCoordinator(plans, func(ctx context.Context, targetIDs []string) error {
 		buildCalls.Add(1)
 		time.Sleep(50 * time.Millisecond)
 		return expectedErr
@@ -190,7 +190,7 @@ func TestBundleBuildCoordinator_DedupesSequentialCallsWithinWindow(t *testing.T)
 	}
 
 	var buildCalls atomic.Int32
-	coordinator := newBundleBuildCoordinator(plans, func(ctx context.Context, bundleName string, targetIDs []string) error {
+	coordinator := newBundleBuildCoordinator(plans, func(ctx context.Context, targetIDs []string) error {
 		buildCalls.Add(1)
 		return nil
 	})
@@ -207,7 +207,7 @@ func TestBundleBuildCoordinator_DedupesSequentialCallsWithinWindow(t *testing.T)
 }
 
 func TestBundleBuildCoordinator_NoBuildTargetsStillCoalesces(t *testing.T) {
-	coordinator := newBundleBuildCoordinator(map[string][]string{}, func(ctx context.Context, bundleName string, targetIDs []string) error {
+	coordinator := newBundleBuildCoordinator(map[string][]string{}, func(ctx context.Context, targetIDs []string) error {
 		return nil
 	})
 

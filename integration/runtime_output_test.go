@@ -9,7 +9,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	envruntime "github.com/vcwx/rpm/environments/runtime"
-	envstarlark "github.com/vcwx/rpm/environments/starlark"
 )
 
 func TestIntegration_ShellProcessRunnerWaitsForSlowOutputDrain(t *testing.T) {
@@ -32,7 +31,7 @@ func TestIntegration_ShellProcessRunnerWaitsForSlowOutputDrain(t *testing.T) {
 
 	workingDir := t.TempDir()
 	marker := filepath.Join(workingDir, "command-completed")
-	target := envstarlark.TargetProcess{
+	target := envruntime.TargetProcess{
 		Ref:        "runtime:slow-output",
 		Command:    `printf 'first\nsecond\nfinal'; : > "$COMPLETION_MARKER"`,
 		WorkingDir: workingDir,

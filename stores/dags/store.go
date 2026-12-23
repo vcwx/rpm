@@ -4,9 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/vcwx/rpm/dag"
+	"github.com/vcwx/rpm/files"
 )
 
 type Node struct {
@@ -43,18 +43,8 @@ func (s *Store) Save(graph *dag.Graph) error {
 		return fmt.Errorf("failed to serialize dag: %w", err)
 	}
 
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("failed to create directory %s: %w", dir, err)
-	}
-
-	tmpPath := s.path + ".tmp"
-	if err = os.WriteFile(tmpPath, data, 0644); err != nil {
-		return fmt.Errorf("failed to write dag file %s: %w", tmpPath, err)
-	}
-
-	if err = os.Rename(tmpPath, s.path); err != nil {
-		return fmt.Errorf("failed to rename dag file: %w", err)
+	if err = files.WriteAtomic(s.path, data, 0644); err != nil {
+		return fmt.Errorf("failed to write dag file %s: %w", s.path, err)
 	}
 
 	return nil

@@ -4,9 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/vcwx/rpm/files"
 )
 
 type Entry struct {
@@ -62,43 +63,26 @@ func (s *Store) Set(targetID string, entry *Entry) {
 	s.entries[targetID] = entry
 }
 
-func (s *Store) Save() error {
+func (s *Store) Delete(targetID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("failed to create directory %s: %w", dir, err)
-	}
+	_, ok := s.entries[targetID]
+	delete(s.entries, targetID)
+	return ok
+}
+
+func (s *Store) Save() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	data, err := json.MarshalIndent(s.entries, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to marshal builds: %w", err)
 	}
 
-	tmp, err := os.CreateTemp(dir, "builds-*.json.tmp")
-	if err != nil {
-		return fmt.Errorf("failed to create temp builds file: %w", err)
-	}
-	tmpPath := tmp.Name()
-
-	if _, err = tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("failed to write builds file %s: %w", tmpPath, err)
-	}
-	if err = tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("failed to close builds file %s: %w", tmpPath, err)
-	}
-	if err = os.Chmod(tmpPath, 0644); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("failed to set builds file permissions: %w", err)
-	}
-
-	if err = os.Rename(tmpPath, s.path); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("failed to rename builds file: %w", err)
+	if err = files.WriteAtomic(s.path, data, 0644); err != nil {
+		return fmt.Errorf("failed to write builds file %s: %w", s.path, err)
 	}
 
 	return nil

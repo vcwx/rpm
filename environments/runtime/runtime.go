@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
-	"os/exec"
-	"path/filepath"
+	"os/signal"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -16,16 +18,18 @@ import (
 	"time"
 
 	"github.com/pkg/errors"
-	envstarlark "github.com/vcwx/rpm/environments/starlark"
+	"github.com/vcwx/rpm/config"
 	rpmexec "github.com/vcwx/rpm/exec"
+	"github.com/vcwx/rpm/files"
+	"github.com/vcwx/rpm/reload"
 )
 
 type ProcessRunner interface {
-	Start(ctx context.Context, target envstarlark.TargetProcess, sink EventSink) (Process, error)
+	Start(ctx context.Context, target TargetProcess, sink EventSink) (Process, error)
 }
 
 type ReadinessRunner interface {
-	Run(ctx context.Context, target envstarlark.TargetProcess, sink EventSink) error
+	Run(ctx context.Context, target TargetProcess, sink EventSink) error
 }
 
 type Process interface {
@@ -34,8 +38,8 @@ type Process interface {
 }
 
 type DependencyRunner interface {
-	Up(ctx context.Context, blueprint string, plan *envstarlark.RuntimePlan) (DependencyStartup, error)
-	Down(ctx context.Context, blueprint string, plan *envstarlark.RuntimePlan) error
+	Up(ctx context.Context, blueprint string, plan *Plan) (DependencyStartup, error)
+	Down(ctx context.Context, blueprint string, plan *Plan) error
 }
 
 type DependencyStartup struct {
@@ -63,7 +67,7 @@ func (e DependencyError) Unwrap() error {
 }
 
 type ReloadWatcher interface {
-	Watch(ctx context.Context, watches []envstarlark.Watch, debounce time.Duration, onChange func(target string, path string)) error
+	Watch(ctx context.Context, watches []Watch, debounce time.Duration, onChange func(reload.Change)) error
 }
 
 type EventSink interface {
@@ -111,6 +115,7 @@ type Options struct {
 	DependencyRunner DependencyRunner
 	ReloadWatcher    ReloadWatcher
 	EventSink        EventSink
+	Stop             config.StopConfig
 	ControlActions   <-chan ControlAction
 	NoDeps           bool
 	NoReload         bool
@@ -118,24 +123,34 @@ type Options struct {
 }
 
 type Runner struct {
-	processes  map[string]Process
-	plan       *envstarlark.RuntimePlan
-	done       chan processExit
-	mu         sync.Mutex
-	opts       Options
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
-	closing    chan struct{}
-	closeOnce  sync.Once
-	stopping   bool
-	restarting int
+	processes map[string]Process
+	plan      *Plan
+	done      chan processExit
+	mu        sync.Mutex
+	opts      Options
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	closing   chan struct{}
+	closeOnce sync.Once
+	stopping  bool
+	servers   *reload.Servers
 }
+
+var errNotRunning = errors.New("runtime is not running")
 
 func NewRunner(opts Options) *Runner {
 	if opts.EventSink == nil {
 		opts.EventSink = discardSink{}
 	}
-	return &Runner{opts: opts, processes: make(map[string]Process), done: make(chan processExit), closing: make(chan struct{})}
+	opts.Stop.SetDefaults()
+	r := &Runner{
+		opts:      opts,
+		processes: make(map[string]Process),
+		done:      make(chan processExit),
+		closing:   make(chan struct{}),
+		servers:   reload.NewServers(*opts.Stop.Reload),
+	}
+	return r
 }
 
 func (r *Runner) setCancel(cancel context.CancelFunc) {
@@ -148,13 +163,13 @@ func (r *Runner) setCancel(cancel context.CancelFunc) {
 	}
 }
 
-func (r *Runner) setPlan(plan *envstarlark.RuntimePlan) {
+func (r *Runner) setPlan(plan *Plan) {
 	r.mu.Lock()
 	r.plan = plan
 	r.mu.Unlock()
 }
 
-func (r *Runner) getPlan() *envstarlark.RuntimePlan {
+func (r *Runner) getPlan() *Plan {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.plan
@@ -169,7 +184,7 @@ func (r *Runner) shutdown(ctx context.Context) {
 	}
 	r.mu.Unlock()
 	r.closeOnce.Do(func() { close(r.closing) })
-	for _, ref := range sortedProcessRefs(processes) {
+	for _, ref := range slices.Sorted(maps.Keys(processes)) {
 		if process := processes[ref]; process != nil {
 			_ = process.Stop(ctx)
 		}
@@ -185,24 +200,20 @@ func (r *Runner) emitExit(exit processExit) {
 }
 
 type startupContext struct {
-	plan        *envstarlark.RuntimePlan
+	plan        *Plan
 	startedDeps bool
 	watchCancel context.CancelFunc
 	recordedErr error
 }
 
-type startupStep struct {
-	name string
-	run  func(context.Context, *startupContext) error
-}
+type startupStep func(context.Context, *startupContext) error
 
 func (r *Runner) startupSteps() []startupStep {
 	return []startupStep{
-		{name: "dependencies", run: r.startDependencies},
-		{name: "before_targets", run: r.runBeforeTargets},
-		{name: "dep_targets", run: r.runDepTargets},
-		{name: "targets", run: r.startTargets},
-		{name: "reload_watcher", run: r.startReloadWatcher},
+		r.startDependencies,
+		r.runBlockingTargets,
+		r.startTargets,
+		r.startReloadWatcher,
 	}
 }
 
@@ -236,23 +247,8 @@ func (r *Runner) startDependencies(ctx context.Context, state *startupContext) e
 	return nil
 }
 
-func (r *Runner) runBeforeTargets(ctx context.Context, state *startupContext) error {
-	for _, target := range state.plan.BeforeTargets {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err := r.runBlockingTarget(ctx, target); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (r *Runner) runDepTargets(ctx context.Context, state *startupContext) error {
-	for _, target := range state.plan.DepTargets {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+func (r *Runner) runBlockingTargets(ctx context.Context, state *startupContext) error {
+	for _, target := range slices.Concat(state.plan.BeforeTargets, state.plan.DepTargets) {
 		if err := r.runBlockingTarget(ctx, target); err != nil {
 			return err
 		}
@@ -307,8 +303,8 @@ func (r *Runner) startReloadWatcher(ctx context.Context, state *startupContext) 
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
-		if err = r.opts.ReloadWatcher.Watch(watchCtx, watches, debounce, func(ref string, path string) {
-			r.reloadTarget(ctx, plan, ref, path)
+		if err = r.opts.ReloadWatcher.Watch(watchCtx, watches, debounce, func(change reload.Change) {
+			_ = r.reloadTarget(ctx, plan, change)
 		}); err != nil && ctx.Err() == nil {
 			r.emitExit(processExit{err: err})
 		}
@@ -316,7 +312,10 @@ func (r *Runner) startReloadWatcher(ctx context.Context, state *startupContext) 
 	return nil
 }
 
-func (r *Runner) Up(ctx context.Context, plan *envstarlark.RuntimePlan) error {
+func (r *Runner) Up(ctx context.Context, plan *Plan) error {
+	closedOutput := make(chan os.Signal, 1)
+	signal.Notify(closedOutput, syscall.SIGPIPE)
+	defer signal.Stop(closedOutput)
 	ctx, cancel := context.WithCancel(ctx)
 	r.setCancel(cancel)
 	defer cancel()
@@ -325,48 +324,38 @@ func (r *Runner) Up(ctx context.Context, plan *envstarlark.RuntimePlan) error {
 	r.setPlan(plan)
 
 	state := &startupContext{plan: plan, watchCancel: func() {}}
+	defer func() {
+		r.tearDown(ctx, state.plan, state.startedDeps)
+		state.watchCancel()
+	}()
 	for _, step := range r.startupSteps() {
 		if ctx.Err() != nil {
-			return r.stopStartup(ctx, state)
+			return state.recordedErr
 		}
-		err := step.run(ctx, state)
+		err := step(ctx, state)
 		if ctx.Err() != nil {
-			return r.stopStartup(ctx, state)
+			return state.recordedErr
 		}
 		if err != nil {
 			if r.opts.Interactive {
-				return r.waitForQuitAfterError(ctx, state.plan, err, state.startedDeps)
+				return r.waitForQuitAfterError(ctx, state.plan, err)
 			}
-			r.stopProcesses(ctx)
-			r.stopDependencies(ctx, state.plan, state.startedDeps)
-			r.opts.EventSink.Emit(Event{Type: EventEnvironmentStopped, Ref: state.plan.Environment.Name})
 			return err
 		}
 	}
-	defer state.watchCancel()
-
-	plan = state.plan
-	startedDeps := state.startedDeps
-	recordedErr := state.recordedErr
 
 	for {
-		if r.idle() && recordedErr == nil {
-			r.stopDependencies(ctx, plan, startedDeps)
-			r.opts.EventSink.Emit(Event{Type: EventEnvironmentStopped, Ref: plan.Environment.Name})
+		if r.idle() && state.recordedErr == nil {
 			return nil
 		}
 		select {
 		case <-ctx.Done():
-			cleanupCtx := context.WithoutCancel(ctx)
-			r.stopProcesses(cleanupCtx)
-			r.stopDependencies(cleanupCtx, plan, startedDeps)
-			r.opts.EventSink.Emit(Event{Type: EventEnvironmentStopped, Ref: plan.Environment.Name})
-			return recordedErr
+			return state.recordedErr
 		case action, ok := <-r.opts.ControlActions:
 			if !ok {
 				continue
 			}
-			r.handleControlAction(ctx, plan, action)
+			r.handleControlAction(ctx, state.plan, action)
 		case exit := <-r.done:
 			if exit.ref != "" {
 				if !r.removeProcess(exit.ref, exit.process) {
@@ -380,12 +369,9 @@ func (r *Runner) Up(ctx context.Context, plan *envstarlark.RuntimePlan) error {
 			}
 			if exit.err != nil {
 				if r.opts.Interactive {
-					recordedErr = firstErr(recordedErr, exit.err)
+					state.recordedErr = firstErr(state.recordedErr, exit.err)
 					continue
 				}
-				r.stopProcesses(ctx)
-				r.stopDependencies(ctx, plan, startedDeps)
-				r.opts.EventSink.Emit(Event{Type: EventEnvironmentStopped, Ref: plan.Environment.Name})
 				return exit.err
 			}
 		}
@@ -395,30 +381,15 @@ func (r *Runner) Up(ctx context.Context, plan *envstarlark.RuntimePlan) error {
 func (r *Runner) Restart(ctx context.Context, ref string) error {
 	plan := r.getPlan()
 	if plan == nil {
-		return fmt.Errorf("runtime is not running")
+		return errNotRunning
 	}
-	target, ok := targetByRef(plan, ref)
-	if !ok {
-		return fmt.Errorf("unknown target %q", ref)
-	}
-	if process := r.processSnapshot()[ref]; process != nil {
-		if err := process.Stop(ctx); err != nil {
-			return err
-		}
-	}
-	r.opts.EventSink.Emit(Event{Type: EventReloadStarted, Ref: ref})
-	if err := r.startTarget(ctx, target); err != nil {
-		r.opts.EventSink.Emit(Event{Type: EventReloadCompleted, Ref: ref, Error: err.Error()})
-		return err
-	}
-	r.opts.EventSink.Emit(Event{Type: EventReloadCompleted, Ref: ref})
-	return nil
+	return r.restartTarget(ctx, plan, ref, "")
 }
 
 func (r *Runner) RestartAll(ctx context.Context) error {
 	plan := r.getPlan()
 	if plan == nil {
-		return fmt.Errorf("runtime is not running")
+		return errNotRunning
 	}
 	for _, ref := range targetOrder(plan) {
 		if _, ok := targetByRef(plan, ref); ok {
@@ -439,23 +410,23 @@ func (r *Runner) Stop() {
 	r.mu.Unlock()
 }
 
-func (r *Runner) stopStartup(ctx context.Context, state *startupContext) error {
-	cleanupCtx := context.WithoutCancel(ctx)
-	r.stopProcesses(cleanupCtx)
-	r.stopDependencies(cleanupCtx, state.plan, state.startedDeps)
-	r.opts.EventSink.Emit(Event{Type: EventEnvironmentStopped, Ref: state.plan.Environment.Name})
-	return state.recordedErr
+func (r *Runner) tearDown(ctx context.Context, plan *Plan, startedDeps bool) {
+	ctx = context.WithoutCancel(ctx)
+	r.servers.Close()
+	r.stopProcesses(ctx)
+	r.stopDependencies(ctx, plan, startedDeps)
+	r.opts.EventSink.Emit(Event{Type: EventEnvironmentStopped, Ref: plan.Environment.Name})
 }
 
-func (r *Runner) handleControlAction(ctx context.Context, plan *envstarlark.RuntimePlan, action ControlAction) {
+func (r *Runner) handleControlAction(ctx context.Context, plan *Plan, action ControlAction) {
 	switch action.Type {
 	case ActionRestartTarget:
 		if action.Ref != "" {
-			r.reloadTarget(ctx, plan, action.Ref, "tui")
+			_ = r.restartTarget(ctx, plan, action.Ref, "tui")
 		}
 	case ActionRestartAll:
 		for _, ref := range targetOrder(plan) {
-			r.reloadTarget(ctx, plan, ref, "tui")
+			_ = r.restartTarget(ctx, plan, ref, "tui")
 		}
 	}
 }
@@ -467,21 +438,13 @@ type processExit struct {
 }
 
 func (r *Runner) idle() bool {
+	return r.servers.Idle(func() bool { return len(r.processSnapshot()) == 0 })
+}
+
+func (r *Runner) isStopping() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.processes) == 0 && r.restarting == 0
-}
-
-func (r *Runner) beginRestart() {
-	r.mu.Lock()
-	r.restarting++
-	r.mu.Unlock()
-}
-
-func (r *Runner) endRestart() {
-	r.mu.Lock()
-	r.restarting--
-	r.mu.Unlock()
+	return r.stopping
 }
 
 func (r *Runner) removeProcess(ref string, process Process) bool {
@@ -492,6 +455,14 @@ func (r *Runner) removeProcess(ref string, process Process) bool {
 		return true
 	}
 	return false
+}
+
+func (r *Runner) takeProcess(ref string) Process {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	process := r.processes[ref]
+	delete(r.processes, ref)
+	return process
 }
 
 func (r *Runner) processSnapshot() map[string]Process {
@@ -506,7 +477,7 @@ func (r *Runner) processSnapshot() map[string]Process {
 
 func (r *Runner) stopProcesses(ctx context.Context) {
 	processes := r.processSnapshot()
-	for _, ref := range sortedProcessRefs(processes) {
+	for _, ref := range slices.Sorted(maps.Keys(processes)) {
 		if process := processes[ref]; process != nil {
 			_ = process.Stop(ctx)
 			r.removeProcess(ref, process)
@@ -521,7 +492,7 @@ func (r *Runner) stopProcess(ctx context.Context, ref string) {
 	}
 }
 
-func (r *Runner) Down(ctx context.Context, plan *envstarlark.RuntimePlan) error {
+func (r *Runner) Down(ctx context.Context, plan *Plan) error {
 	if r.opts.DependencyRunner != nil {
 		if err := r.opts.DependencyRunner.Down(ctx, plan.Environment.Name, plan); err != nil {
 			return err
@@ -531,9 +502,12 @@ func (r *Runner) Down(ctx context.Context, plan *envstarlark.RuntimePlan) error 
 	return nil
 }
 
-func (r *Runner) startTarget(ctx context.Context, target envstarlark.TargetProcess) error {
+func (r *Runner) startTarget(ctx context.Context, target TargetProcess) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if r.isStopping() {
+		return errNotRunning
 	}
 	if r.opts.ProcessRunner == nil {
 		return fmt.Errorf("process runner is required")
@@ -550,7 +524,7 @@ func (r *Runner) startTarget(ctx context.Context, target envstarlark.TargetProce
 	if r.stopping || ctx.Err() != nil {
 		r.mu.Unlock()
 		_ = process.Stop(context.WithoutCancel(ctx))
-		return ctx.Err()
+		return firstErr(ctx.Err(), errNotRunning)
 	}
 	r.processes[target.Ref] = process
 	r.wg.Add(1)
@@ -566,7 +540,7 @@ func (r *Runner) startTarget(ctx context.Context, target envstarlark.TargetProce
 	return nil
 }
 
-func (r *Runner) runReadiness(ctx context.Context, target envstarlark.TargetProcess) error {
+func (r *Runner) runReadiness(ctx context.Context, target TargetProcess) error {
 	if strings.TrimSpace(target.ReadinessCmd) == "" {
 		return nil
 	}
@@ -581,19 +555,23 @@ func (r *Runner) runReadiness(ctx context.Context, target envstarlark.TargetProc
 		return nil
 	}
 	err = errors.Wrapf(err, "%s readiness check failed", target.Ref)
-	r.stopProcess(ctx, target.Ref)
+	r.stopProcess(context.WithoutCancel(ctx), target.Ref)
 	r.opts.EventSink.Emit(Event{Type: EventProcessExited, Ref: target.Ref, Error: err.Error()})
 	return err
 }
 
-func (r *Runner) runBlockingTarget(ctx context.Context, target envstarlark.TargetProcess) error {
+func (r *Runner) runBlockingTarget(ctx context.Context, target TargetProcess) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if r.opts.ProcessRunner == nil {
 		return fmt.Errorf("process runner is required")
 	}
-	process, err := r.opts.ProcessRunner.Start(ctx, target, r.opts.EventSink)
+	start := r.opts.ProcessRunner.Start
+	if runner, ok := r.opts.ProcessRunner.(foregroundRunner); ok && !r.opts.Interactive {
+		start = runner.StartForeground
+	}
+	process, err := start(ctx, target, r.opts.EventSink)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -628,66 +606,102 @@ func (r *Runner) runBlockingTarget(ctx context.Context, target envstarlark.Targe
 	return err
 }
 
-func (r *Runner) reloadTarget(ctx context.Context, plan *envstarlark.RuntimePlan, ref string, path string) {
-	target, ok := targetByRef(plan, ref)
-	if !ok || !target.Reload {
-		return
+func (r *Runner) restartTarget(ctx context.Context, plan *Plan, ref string, path string) error {
+	server, err := r.server(ctx, plan, ref, path)
+	if err != nil {
+		return err
 	}
-	r.beginRestart()
-	defer r.endRestart()
-	r.opts.EventSink.Emit(Event{Type: EventReloadStarted, Ref: ref, Path: path})
-	if process := r.processSnapshot()[ref]; process != nil {
-		_ = process.Stop(ctx)
-	}
-	if err := r.startTarget(ctx, target); err != nil {
-		r.opts.EventSink.Emit(Event{Type: EventReloadCompleted, Ref: ref, Path: path, Error: err.Error()})
-		return
-	}
-	r.opts.EventSink.Emit(Event{Type: EventReloadCompleted, Ref: ref, Path: path})
+	return r.servers.Restart(ctx, server)
 }
 
-func (r *Runner) reloadEnabled(plan *envstarlark.RuntimePlan) bool {
+func (r *Runner) reloadTarget(ctx context.Context, plan *Plan, change reload.Change) error {
+	server, err := r.server(ctx, plan, change.Ref, change.Path)
+	if err != nil {
+		return err
+	}
+	return r.servers.Reload(ctx, server, change.Received)
+}
+
+func (r *Runner) server(ctx context.Context, plan *Plan, ref string, path string) (reload.Server, error) {
+	target, ok := targetByRef(plan, ref)
+	if !ok {
+		return reload.Server{}, fmt.Errorf("unknown target %q", ref)
+	}
+	if r.isStopping() {
+		return reload.Server{}, errNotRunning
+	}
+	return reload.Server{
+		Ref: ref,
+		Stop: func(stopCtx context.Context) {
+			r.opts.EventSink.Emit(Event{Type: EventReloadStarted, Ref: ref, Path: path})
+			if process := r.takeProcess(ref); process != nil {
+				_ = process.Stop(stopCtx)
+			}
+		},
+		Start: func() error {
+			completed := Event{Type: EventReloadCompleted, Ref: ref, Path: path}
+			err := r.startTarget(ctx, targetWithCurrentDotenv(target, plan.DependencyEnv))
+			if err != nil {
+				completed.Error = err.Error()
+			}
+			r.opts.EventSink.Emit(completed)
+			return err
+		},
+	}, nil
+}
+
+func (r *Runner) reloadEnabled(plan *Plan) bool {
 	return !r.opts.NoReload && plan.Environment.LiveReload.Enabled
 }
 
+type foregroundRunner interface {
+	StartForeground(ctx context.Context, target TargetProcess, sink EventSink) (Process, error)
+}
+
+type startShell func(ctx context.Context, command string, opts *rpmexec.ShellOptions) (*rpmexec.Process, error)
+
 type ShellProcessRunner struct {
 	shell string
+	stop  config.StopConfig
 	out   io.Writer
 	err   io.Writer
 }
-
-const shellProcessStopTimeout = 10 * time.Second
 
 func NewShellProcessRunner(shell string, out io.Writer, err io.Writer) *ShellProcessRunner {
 	return &ShellProcessRunner{shell: shell, out: out, err: err}
 }
 
-func (r *ShellProcessRunner) Start(ctx context.Context, target envstarlark.TargetProcess, sink EventSink) (Process, error) {
-	if sink == nil {
-		sink = discardSink{}
-	}
-	parts := strings.Fields(r.shell)
-	if len(parts) == 0 {
-		parts = []string{"/bin/sh"}
-	}
-	args := append([]string{}, parts[1:]...)
-	args = append(args, "-c", target.Command)
-	cmd := exec.CommandContext(ctx, parts[0], args...)
-	cmd.Dir = target.WorkingDir
-	cmd.Env = ProcessEnv(target.Env)
-	stdout := &lineEventWriter{sink: sink, ref: target.Ref, stream: "stdout"}
-	stderr := &lineEventWriter{sink: sink, ref: target.Ref, stream: "stderr"}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	process := &shellProcess{cmd: cmd, waitDone: make(chan struct{}), stdout: stdout, stderr: stderr}
-	go process.wait()
-	return process, nil
+func (r *ShellProcessRunner) WithStop(stop config.StopConfig) *ShellProcessRunner {
+	r.stop = stop
+	return r
 }
 
-func (r *ShellProcessRunner) Run(ctx context.Context, target envstarlark.TargetProcess, sink EventSink) error {
+func (r *ShellProcessRunner) Start(ctx context.Context, target TargetProcess, sink EventSink) (Process, error) {
+	return r.start(ctx, target, sink, rpmexec.StartProcess)
+}
+
+func (r *ShellProcessRunner) StartForeground(ctx context.Context, target TargetProcess, sink EventSink) (Process, error) {
+	return r.start(ctx, target, sink, rpmexec.StartForegroundProcess)
+}
+
+func (r *ShellProcessRunner) start(ctx context.Context, target TargetProcess, sink EventSink, start startShell) (Process, error) {
+	stdout := NewEventWriter(sink, target.Ref, "stdout")
+	stderr := NewEventWriter(sink, target.Ref, "stderr")
+	process, err := start(ctx, target.Command, &rpmexec.ShellOptions{
+		WorkDir: target.WorkingDir,
+		Env:     rpmexec.ProcessEnv(target.Env),
+		Shell:   r.shell,
+		Stop:    r.stop,
+		Stdout:  stdout,
+		Stderr:  stderr,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &shellProcess{process: process, stdout: stdout, stderr: stderr}, nil
+}
+
+func (r *ShellProcessRunner) Run(ctx context.Context, target TargetProcess, sink EventSink) error {
 	target.Command = target.ReadinessCmd
 	process, err := r.Start(ctx, target, sink)
 	if err != nil {
@@ -697,43 +711,26 @@ func (r *ShellProcessRunner) Run(ctx context.Context, target envstarlark.TargetP
 }
 
 type shellProcess struct {
-	cmd      *exec.Cmd
-	waitDone chan struct{}
-	stdout   *lineEventWriter
-	stderr   *lineEventWriter
-	waitErr  error
-	once     sync.Once
+	process *rpmexec.Process
+	stdout  io.Closer
+	stderr  io.Closer
+}
+
+func (p *shellProcess) PID() int {
+	return p.process.PID()
 }
 
 func (p *shellProcess) Wait() error {
-	<-p.waitDone
-	return p.waitErr
+	err := p.process.Wait()
+	_ = p.stdout.Close()
+	_ = p.stderr.Close()
+	return err
 }
 
 func (p *shellProcess) Stop(ctx context.Context) error {
-	if p.cmd.Process == nil {
-		return nil
-	}
-	_ = p.cmd.Process.Signal(syscall.SIGTERM)
-	select {
-	case <-p.waitDone:
-		return nil
-	case <-time.After(shellProcessStopTimeout):
-		_ = p.cmd.Process.Kill()
-	case <-ctx.Done():
-		_ = p.cmd.Process.Kill()
-	}
-	<-p.waitDone
+	p.process.Stop(ctx)
+	_ = p.Wait()
 	return nil
-}
-
-func (p *shellProcess) wait() {
-	p.once.Do(func() {
-		p.waitErr = p.cmd.Wait()
-		p.stdout.flush()
-		p.stderr.flush()
-		close(p.waitDone)
-	})
 }
 
 type LineEventSink struct {
@@ -843,31 +840,7 @@ type discardSink struct{}
 
 func (discardSink) Emit(Event) {}
 
-func ProcessEnv(values map[string]string) []string {
-	envMap := make(map[string]string)
-	for _, item := range os.Environ() {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			envMap[key] = value
-		}
-	}
-	for key, value := range values {
-		envMap[key] = value
-	}
-
-	keys := make([]string, 0, len(values))
-	for key := range envMap {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	env := make([]string, 0, len(keys))
-	for _, key := range keys {
-		env = append(env, key+"="+envMap[key])
-	}
-	return env
-}
-
-func targetOrder(plan *envstarlark.RuntimePlan) []string {
+func targetOrder(plan *Plan) []string {
 	if len(plan.RunOrder) == 0 {
 		refs := make([]string, 0, len(plan.Targets))
 		for _, target := range plan.Targets {
@@ -885,63 +858,43 @@ func targetOrder(plan *envstarlark.RuntimePlan) []string {
 	return refs
 }
 
-func targetByRef(plan *envstarlark.RuntimePlan, ref string) (envstarlark.TargetProcess, bool) {
+func targetByRef(plan *Plan, ref string) (TargetProcess, bool) {
 	for _, target := range plan.Targets {
 		if target.Ref == ref {
 			return target, true
 		}
 	}
-	return envstarlark.TargetProcess{}, false
+	return TargetProcess{}, false
 }
 
-func (r *Runner) declareUnits(plan *envstarlark.RuntimePlan) {
+func (r *Runner) declareUnits(plan *Plan) {
 	for _, dep := range plan.Dependencies {
-		bundle, name := splitRef(dep.Ref)
-		r.opts.EventSink.Emit(Event{
-			Type:   EventUnitDeclared,
-			Ref:    dep.Ref,
-			Bundle: bundle,
-			Name:   name,
-			Kind:   "dependency",
-			Status: "pending",
-		})
+		r.declareUnit(dep.Ref, "dependency")
 	}
-	for _, before := range plan.BeforeTargets {
-		bundle, name := splitRef(before.Ref)
-		r.opts.EventSink.Emit(Event{
-			Type:   EventUnitDeclared,
-			Ref:    before.Ref,
-			Bundle: bundle,
-			Name:   name,
-			Kind:   "before",
-			Status: "pending",
-		})
+	for _, target := range plan.BeforeTargets {
+		r.declareUnit(target.Ref, "before")
 	}
-	for _, dep := range plan.DepTargets {
-		bundle, name := splitRef(dep.Ref)
-		r.opts.EventSink.Emit(Event{
-			Type:   EventUnitDeclared,
-			Ref:    dep.Ref,
-			Bundle: bundle,
-			Name:   name,
-			Kind:   "dep_target",
-			Status: "pending",
-		})
+	for _, target := range plan.DepTargets {
+		r.declareUnit(target.Ref, "dep_target")
 	}
 	for _, target := range plan.Targets {
-		bundle, name := splitRef(target.Ref)
-		r.opts.EventSink.Emit(Event{
-			Type:   EventUnitDeclared,
-			Ref:    target.Ref,
-			Bundle: bundle,
-			Name:   name,
-			Kind:   "target",
-			Status: "pending",
-		})
+		r.declareUnit(target.Ref, "target")
 	}
 }
 
-func (r *Runner) emitDependencyFailure(plan *envstarlark.RuntimePlan, err error) {
+func (r *Runner) declareUnit(ref string, kind string) {
+	bundle, name := splitRef(ref)
+	r.opts.EventSink.Emit(Event{
+		Type:   EventUnitDeclared,
+		Ref:    ref,
+		Bundle: bundle,
+		Name:   name,
+		Kind:   kind,
+		Status: "pending",
+	})
+}
+
+func (r *Runner) emitDependencyFailure(plan *Plan, err error) {
 	var depErr DependencyError
 	if errors.As(err, &depErr) && depErr.Ref != "" {
 		r.opts.EventSink.Emit(Event{Type: EventDependencyFailed, Ref: depErr.Ref, Error: err.Error()})
@@ -950,14 +903,10 @@ func (r *Runner) emitDependencyFailure(plan *envstarlark.RuntimePlan, err error)
 	r.opts.EventSink.Emit(Event{Type: EventDependencyFailed, Ref: "dependencies", Error: err.Error()})
 }
 
-func (r *Runner) waitForQuitAfterError(ctx context.Context, plan *envstarlark.RuntimePlan, err error, startedDeps bool) error {
+func (r *Runner) waitForQuitAfterError(ctx context.Context, plan *Plan, err error) error {
 	for {
 		select {
 		case <-ctx.Done():
-			cleanupCtx := context.WithoutCancel(ctx)
-			r.stopProcesses(cleanupCtx)
-			r.stopDependencies(cleanupCtx, plan, startedDeps)
-			r.opts.EventSink.Emit(Event{Type: EventEnvironmentStopped, Ref: plan.Environment.Name})
 			return err
 		case action, ok := <-r.opts.ControlActions:
 			if !ok {
@@ -980,7 +929,7 @@ func (r *Runner) waitForQuitAfterError(ctx context.Context, plan *envstarlark.Ru
 	}
 }
 
-func (r *Runner) stopDependencies(ctx context.Context, plan *envstarlark.RuntimePlan, started bool) {
+func (r *Runner) stopDependencies(ctx context.Context, plan *Plan, started bool) {
 	if started && r.opts.DependencyRunner != nil {
 		_ = r.opts.DependencyRunner.Down(ctx, plan.Environment.Name, plan)
 	}
@@ -1001,8 +950,8 @@ func firstErr(existing error, next error) error {
 	return next
 }
 
-func enabledWatches(plan *envstarlark.RuntimePlan) []envstarlark.Watch {
-	watches := []envstarlark.Watch{}
+func enabledWatches(plan *Plan) []Watch {
+	watches := []Watch{}
 	for _, watch := range plan.Watches {
 		if watch.Enabled && watch.Reload {
 			watches = append(watches, watch)
@@ -1011,39 +960,21 @@ func enabledWatches(plan *envstarlark.RuntimePlan) []envstarlark.Watch {
 	return watches
 }
 
-func sortedProcessRefs(processes map[string]Process) []string {
-	refs := make([]string, 0, len(processes))
-	for ref := range processes {
-		refs = append(refs, ref)
-	}
-	sort.Strings(refs)
-	return refs
-}
-
-func planWithDependencyEnv(plan *envstarlark.RuntimePlan, env map[string]string) *envstarlark.RuntimePlan {
+func planWithDependencyEnv(plan *Plan, env map[string]string) *Plan {
 	if len(env) == 0 {
 		return plan
 	}
 	syncDependencyEnvDotenvFiles(plan, env)
-	next := *plan
-	next.BeforeTargets = append([]envstarlark.TargetProcess{}, plan.BeforeTargets...)
-	for i := range next.BeforeTargets {
-		next.BeforeTargets[i] = targetWithDependencyEnv(next.BeforeTargets[i], env)
-	}
-	next.DepTargets = append([]envstarlark.TargetProcess{}, plan.DepTargets...)
-	for i := range next.DepTargets {
-		next.DepTargets[i] = targetWithDependencyEnv(next.DepTargets[i], env)
-	}
-	next.Targets = append([]envstarlark.TargetProcess{}, plan.Targets...)
-	for i := range next.Targets {
-		next.Targets[i] = targetWithDependencyEnv(next.Targets[i], env)
-	}
-	return &next
+	next := plan.MapTargets(func(target TargetProcess) TargetProcess {
+		return targetWithDependencyEnv(target, env)
+	})
+	next.DependencyEnv = env
+	return next
 }
 
 const (
-	dotenvBlockBegin = "# >>> rpm dependency env (managed by `rpm env up`) >>>"
-	dotenvBlockEnd   = "# <<< rpm dependency env <<<"
+	dotenvBlockBegin = rpmexec.DependencyEnvBegin
+	dotenvBlockEnd   = rpmexec.DependencyEnvEnd
 )
 
 // syncDependencyEnvDotenvFiles defines dependency env vars (such as published
@@ -1051,12 +982,9 @@ const (
 // injected into their environment, but applications that reload dotenv files
 // themselves expand ${VAR} from the file's own scope, so the definitions must
 // exist in the file for those values to resolve.
-func syncDependencyEnvDotenvFiles(plan *envstarlark.RuntimePlan, env map[string]string) {
+func syncDependencyEnvDotenvFiles(plan *Plan, env map[string]string) {
 	seen := make(map[string]bool)
-	targets := append([]envstarlark.TargetProcess{}, plan.BeforeTargets...)
-	targets = append(targets, plan.DepTargets...)
-	targets = append(targets, plan.Targets...)
-	for _, target := range targets {
+	for _, target := range plan.AllTargets() {
 		for _, file := range target.DotenvFiles {
 			if seen[file] {
 				continue
@@ -1081,18 +1009,13 @@ func upsertDependencyEnvBlock(path string, env map[string]string) {
 	body, hadBlock := stripDependencyEnvBlock(content)
 	if len(env) == 0 {
 		if hadBlock {
-			_ = atomicWriteFile(path, []byte(body), dotenvFileMode(path))
+			_ = files.WriteAtomic(path, []byte(body), dotenvFileMode(path))
 		}
 		return
 	}
-	keys := make([]string, 0, len(env))
-	for key := range env {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
 	var block strings.Builder
 	block.WriteString(dotenvBlockBegin + "\n")
-	for _, key := range keys {
+	for _, key := range slices.Sorted(maps.Keys(env)) {
 		block.WriteString(key + "=" + env[key] + "\n")
 	}
 	block.WriteString(dotenvBlockEnd + "\n")
@@ -1100,27 +1023,7 @@ func upsertDependencyEnvBlock(path string, env map[string]string) {
 	if next == content {
 		return
 	}
-	_ = atomicWriteFile(path, []byte(next), dotenvFileMode(path))
-}
-
-func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".rpm-dotenv-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpPath, mode); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, path)
+	_ = files.WriteAtomic(path, []byte(next), dotenvFileMode(path))
 }
 
 func stripDependencyEnvBlock(content string) (string, bool) {
@@ -1152,7 +1055,7 @@ func dotenvFileMode(path string) os.FileMode {
 	return 0o644
 }
 
-func targetWithDependencyEnv(target envstarlark.TargetProcess, env map[string]string) envstarlark.TargetProcess {
+func targetWithDependencyEnv(target TargetProcess, env map[string]string) TargetProcess {
 	values := copyStringMap(target.Env)
 	if values == nil {
 		values = make(map[string]string)
@@ -1170,7 +1073,14 @@ func targetWithDependencyEnv(target envstarlark.TargetProcess, env map[string]st
 	return target
 }
 
-func targetDotenvEnv(target envstarlark.TargetProcess) map[string]string {
+func targetWithCurrentDotenv(target TargetProcess, dependencyEnv map[string]string) TargetProcess {
+	if target.BaseEnv != nil {
+		target.Env = target.BaseEnv
+	}
+	return targetWithDependencyEnv(target, dependencyEnv)
+}
+
+func targetDotenvEnv(target TargetProcess) map[string]string {
 	values := make(map[string]string)
 	for _, file := range target.DotenvFiles {
 		fileVars, err := rpmexec.LoadDotenv(file)
@@ -1187,32 +1097,15 @@ func targetDotenvEnv(target envstarlark.TargetProcess) map[string]string {
 	return copyStringMap(target.DotenvEnv)
 }
 
+var envReference = regexp.MustCompile(`\$\{[^}]*\}`)
+
 func substituteEnv(value string, env map[string]string) string {
-	if !strings.Contains(value, "${") {
-		return value
-	}
-	var result strings.Builder
-	for {
-		start := strings.Index(value, "${")
-		if start == -1 {
-			result.WriteString(value)
-			return result.String()
+	return envReference.ReplaceAllStringFunc(value, func(reference string) string {
+		if replacement, ok := env[reference[2:len(reference)-1]]; ok {
+			return replacement
 		}
-		result.WriteString(value[:start])
-		rest := value[start+2:]
-		end := strings.Index(rest, "}")
-		if end == -1 {
-			result.WriteString(value[start:])
-			return result.String()
-		}
-		name := rest[:end]
-		if replacement, ok := env[name]; ok {
-			result.WriteString(replacement)
-		} else {
-			result.WriteString(value[start : start+end+3])
-		}
-		value = rest[end+1:]
-	}
+		return reference
+	})
 }
 
 func copyStringMap(values map[string]string) map[string]string {

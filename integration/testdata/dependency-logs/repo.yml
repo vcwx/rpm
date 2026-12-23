@@ -1,3 +1,15 @@
 project:
   name: dependency-logs
 shell: /bin/sh
+env:
+  deps:
+    - name: postgres
+      image: postgres:17
+      env:
+        POSTGRES_PASSWORD: rpm-test
+      readiness-cmd: |
+        timeout 90 sh -c 'until docker exec "$DOCKER_CONTAINER_NAME" pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done'
+    - name: nginx
+      image: nginx:1.27-alpine
+      readiness-cmd: |
+        timeout 90 sh -c 'until docker exec "$DOCKER_CONTAINER_NAME" wget -q -O /dev/null http://127.0.0.1/; do sleep 1; done; i=0; while [ "$i" -lt 25 ]; do docker exec "$DOCKER_CONTAINER_NAME" wget -q -O /dev/null http://127.0.0.1/; i=$((i+1)); done'
