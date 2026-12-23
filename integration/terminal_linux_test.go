@@ -167,7 +167,11 @@ func waitForInterruptHandlers(t *testing.T, rpm int, child int) {
 				return false
 			}
 			caught, err := strconv.ParseUint(string(fields[2]), 16, 64)
-			if err != nil || pid != child && caught&(1<<(syscall.SIGINT-1)) == 0 {
+			if err != nil {
+				return false
+			}
+			group, err := syscall.Getpgid(pid)
+			if err != nil || pid != child && group == rpm && caught&(1<<(syscall.SIGINT-1)) == 0 {
 				return false
 			}
 			if pid, err = strconv.Atoi(string(fields[1])); err != nil || pid == rpm {
