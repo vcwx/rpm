@@ -2,7 +2,7 @@
 
 Simple language-agnostic build and test tool with a development runtime for monorepos.
 
-![TUI demo](https://github.com/vcwx/rpm/raw/main/docs/media/tui-demo.gif "Env runtime TUI demo")
+![TUI demo](https://github.com/vcwx/rpm/raw/main/docs/media/tui-demo.webp "Env runtime TUI demo")
 
 ## Install
 
