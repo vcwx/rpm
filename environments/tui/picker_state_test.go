@@ -72,6 +72,14 @@ func TestToggleGroupExpansionHidesChildren(t *testing.T) {
 	}
 }
 
+func TestToggleCollapsedGroupSelectsItsChildren(t *testing.T) {
+	state := initialSelectionState(sampleRequest())
+	state = toggleSelectionItem(toggleGroupExpansion(state))
+	if got := selectedRefs(state); !reflect.DeepEqual(got, []string{"core:a", "core:b"}) {
+		t.Fatalf("expected both hidden children selected, got %v", got)
+	}
+}
+
 func TestSelectedRefsSorted(t *testing.T) {
 	state := initialSelectionState(sampleRequest())
 	state.items[2].Selected = true

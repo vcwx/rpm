@@ -28,18 +28,6 @@ const (
 	kindEnvironment unitKind = "environment"
 )
 
-const maxOutputLines = 500
-
-var statusOrder = map[unitStatus]int{
-	statusFailed:    0,
-	statusReloading: 1,
-	statusStarting:  2,
-	statusRunning:   3,
-	statusPending:   4,
-	statusExited:    4,
-	statusStopped:   6,
-}
-
 var kindOrder = map[unitKind]int{
 	kindDependency:  0,
 	kindBefore:      1,
@@ -49,20 +37,24 @@ var kindOrder = map[unitKind]int{
 }
 
 type unitState struct {
-	Ref         string
-	Bundle      string
-	Name        string
-	Kind        unitKind
-	Status      unitStatus
-	Output      []string
-	OutputCount int
+	Ref    string
+	Bundle string
+	Name   string
+	Kind   unitKind
+	Status unitStatus
+	Output []string
+}
+
+type bundleLine struct {
+	ref  string
+	text string
 }
 
 type envState struct {
 	blueprint        string
-	selected         int
 	showDependencies bool
 	units            []unitState
+	bundleOutput     []bundleLine
 }
 
 func newEnvState(blueprint string) envState {
@@ -105,8 +97,10 @@ func applyEvent(state envState, event envruntime.Event) envState {
 		if ref == "" {
 			ref = "dependencies"
 		}
+		message := firstNonEmpty(event.Error, event.Message, "dependency failed")
 		next = upsertUnit(state, ref, kindDependency, statusFailed, event)
-		next = appendOutput(next, ref, firstNonEmpty(event.Error, event.Message, "dependency failed"))
+		next = appendOutput(next, ref, message)
+		next.bundleOutput = append(next.bundleOutput, bundleLine{ref: ref, text: message})
 	case envruntime.EventReloadStarted:
 		next = upsertUnit(state, event.Ref, kindTarget, statusReloading, event)
 	case envruntime.EventReloadCompleted:
@@ -130,7 +124,7 @@ func applyEvent(state envState, event envruntime.Event) envState {
 	default:
 		return state
 	}
-	return clampSelection(next)
+	return next
 }
 
 func outputStatus(state envState, ref string) unitStatus {
@@ -186,20 +180,17 @@ func appendOutput(state envState, ref string, line string) envState {
 	if ref == "" {
 		ref = "environment"
 	}
+	line = overwriteCarriageReturns(line)
 	units := make([]unitState, len(state.units))
 	copy(units, state.units)
 	for i := range units {
 		if units[i].Ref != ref {
 			continue
 		}
-		output := make([]string, len(units[i].Output), len(units[i].Output)+1)
-		copy(output, units[i].Output)
-		output = append(output, line)
-		if len(output) > maxOutputLines {
-			output = output[len(output)-maxOutputLines:]
+		units[i].Output = append(units[i].Output, line)
+		if units[i].Kind != kindDependency {
+			state.bundleOutput = append(state.bundleOutput, bundleLine{ref: ref, text: line})
 		}
-		units[i].Output = output
-		units[i].OutputCount++
 		break
 	}
 	state.units = units
@@ -230,25 +221,9 @@ func orderUnits(units []unitState, showDependencies bool) []unitState {
 		if out[i].Kind != out[j].Kind {
 			return kindOrder[out[i].Kind] < kindOrder[out[j].Kind]
 		}
-		if statusOrder[out[i].Status] != statusOrder[out[j].Status] {
-			return statusOrder[out[i].Status] < statusOrder[out[j].Status]
-		}
 		return out[i].Ref < out[j].Ref
 	})
 	return out
-}
-
-func clampSelection(state envState) envState {
-	visible := orderUnits(state.units, state.showDependencies)
-	selected := state.selected
-	if selected > len(visible)-1 {
-		selected = len(visible) - 1
-	}
-	if selected < 0 {
-		selected = 0
-	}
-	state.selected = selected
-	return state
 }
 
 type unitSummary struct {
@@ -256,11 +231,23 @@ type unitSummary struct {
 	dependencies int
 	targets      int
 	before       int
-	pending      int
 	running      int
 	reloading    int
 	failed       int
 	stopped      int
+}
+
+func (s unitSummary) status() unitStatus {
+	switch {
+	case s.failed > 0:
+		return statusFailed
+	case s.reloading > 0:
+		return statusReloading
+	case s.running > 0:
+		return statusRunning
+	default:
+		return statusPending
+	}
 }
 
 func summarize(units []unitState) unitSummary {
@@ -276,8 +263,6 @@ func summarize(units []unitState) unitSummary {
 			summary.before++
 		}
 		switch unit.Status {
-		case statusPending:
-			summary.pending++
 		case statusRunning:
 			summary.running++
 		case statusReloading:
@@ -289,6 +274,34 @@ func summarize(units []unitState) unitSummary {
 		}
 	}
 	return summary
+}
+
+type bundleTag struct {
+	name  string
+	color int
+}
+
+func bundleTags(units []unitState) map[string]bundleTag {
+	targets := make(map[string]int)
+	colors := make(map[string]int)
+	for _, unit := range units {
+		if unit.Kind == kindTarget {
+			targets[unit.Bundle]++
+		}
+	}
+	tags := make(map[string]bundleTag, len(units))
+	for _, unit := range units {
+		bundle := firstNonEmpty(unit.Bundle, unit.Ref)
+		if _, ok := colors[bundle]; !ok {
+			colors[bundle] = len(colors)
+		}
+		name := bundle
+		if targets[unit.Bundle] > 1 {
+			name = unit.Ref
+		}
+		tags[unit.Ref] = bundleTag{name: name, color: colors[bundle]}
+	}
+	return tags
 }
 
 func visibleWindow(length, selected, height int) (int, int) {

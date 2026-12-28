@@ -20,8 +20,10 @@ type Controller interface {
 }
 
 type ProgramSink struct {
-	mu      sync.RWMutex
-	program *tea.Program
+	mu       sync.Mutex
+	program  *tea.Program
+	pending  []envruntime.Event
+	flushing bool
 }
 
 func NewProgramSink() *ProgramSink {
@@ -35,11 +37,29 @@ func (s *ProgramSink) Bind(program *tea.Program) {
 }
 
 func (s *ProgramSink) Emit(event envruntime.Event) {
-	s.mu.RLock()
-	program := s.program
-	s.mu.RUnlock()
-	if program != nil {
-		program.Send(eventMsg{event: event})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.program == nil {
+		return
+	}
+	s.pending = append(s.pending, event)
+	if !s.flushing {
+		s.flushing = true
+		go s.flush(s.program)
+	}
+}
+
+func (s *ProgramSink) flush(program *tea.Program) {
+	for {
+		s.mu.Lock()
+		events := s.pending
+		s.pending = nil
+		s.flushing = len(events) > 0
+		s.mu.Unlock()
+		if len(events) == 0 {
+			return
+		}
+		program.Send(eventsMsg(events))
 	}
 }
 
@@ -66,6 +86,7 @@ func RunDashboard(ctx context.Context, cfg DashboardConfig) error {
 	}
 	model := newDashboardModel(newTheme(output), zone.DefaultManager, cfg.Controller, cfg.Blueprint, true)
 	model.ctx = ctx
+	model.copyText = func(text string) error { return copyToClipboard(output, text) }
 
 	opts := []tea.ProgramOption{
 		tea.WithAltScreen(),
