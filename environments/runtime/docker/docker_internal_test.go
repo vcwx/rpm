@@ -13,6 +13,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vcwx/rpm/environments/metrics"
 )
 
 func TestSDKBackendClientDoesNotInspectDefaultDockerContext(t *testing.T) {
@@ -140,4 +141,38 @@ func TestReuseExistingContainerReportsRunningContainerWithoutStart(t *testing.T)
 	assert.True(t, reused)
 	assert.Equal(t, map[string]string{"6379/tcp": "6379"}, state.Ports)
 	assert.Equal(t, []string{"inspect abc123"}, cli.calls)
+}
+
+func TestContainerSample(t *testing.T) {
+	cpu := func(used uint64, system uint64) container.CPUStats {
+		return container.CPUStats{CPUUsage: container.CPUUsage{TotalUsage: used}, SystemUsage: system, OnlineCPUs: 4}
+	}
+	tests := map[string]struct {
+		stats    container.StatsResponse
+		expected metrics.Sample
+	}{
+		"cpu is a share of the whole machine": {
+			stats:    container.StatsResponse{PreCPUStats: cpu(100, 1000), CPUStats: cpu(200, 1400)},
+			expected: metrics.Sample{CPU: 25},
+		},
+		"first sample has no cpu": {
+			stats: container.StatsResponse{CPUStats: cpu(200, 1400)},
+		},
+		"stopped container has no usage": {
+			stats: container.StatsResponse{PreCPUStats: cpu(200, 1400)},
+		},
+		"cgroup v2 file cache is excluded": {
+			stats:    container.StatsResponse{MemoryStats: container.MemoryStats{Usage: 500, Stats: map[string]uint64{"inactive_file": 200}}},
+			expected: metrics.Sample{MemBytes: 300},
+		},
+		"cgroup v1 file cache is excluded": {
+			stats:    container.StatsResponse{MemoryStats: container.MemoryStats{Usage: 500, Stats: map[string]uint64{"inactive_file": 50, "total_inactive_file": 200}}},
+			expected: metrics.Sample{MemBytes: 300},
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, test.expected, containerSample(test.stats))
+		})
+	}
 }

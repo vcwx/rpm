@@ -76,10 +76,10 @@ func (s *processSampler) Sample(ctx context.Context) Snapshot {
 			}
 		}
 
-		sample := Sample{CPU: percent, MemBytes: used.memBytes}
-		snapshot.Targets[ref] = sample
-		snapshot.Total.CPU += percent
-		snapshot.Total.MemBytes += used.memBytes
+		snapshot.add(ref, Sample{CPU: percent, MemBytes: used.memBytes})
+	}
+	for ref, sample := range s.registry.recorded() {
+		snapshot.add(ref, sample)
 	}
 
 	s.prevCPU = nextCPU

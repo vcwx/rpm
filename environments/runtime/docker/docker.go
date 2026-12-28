@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
@@ -27,6 +28,7 @@ import (
 	"github.com/moby/moby/client"
 	"github.com/pkg/errors"
 	"github.com/vcwx/rpm/config"
+	"github.com/vcwx/rpm/environments/metrics"
 	envruntime "github.com/vcwx/rpm/environments/runtime"
 	rpmexec "github.com/vcwx/rpm/exec"
 	"golang.org/x/sync/errgroup"
@@ -37,6 +39,7 @@ type Backend interface {
 	EnsureVolume(ctx context.Context, name string) (bool, error)
 	EnsureContainer(ctx context.Context, spec ContainerSpec) (ContainerState, error)
 	FollowContainerLogs(ctx context.Context, name string, since time.Time, stdout io.Writer, stderr io.Writer) error
+	FollowContainerStats(ctx context.Context, name string, record func(metrics.Sample)) error
 	WaitContainer(ctx context.Context, name string) (int64, error)
 	StopContainer(ctx context.Context, name string) error
 	RemoveContainer(ctx context.Context, name string) error
@@ -60,6 +63,7 @@ type Options struct {
 	CacheDir        string
 	ReadinessRunner ReadinessRunner
 	EventSink       envruntime.EventSink
+	Metrics         *metrics.Registry
 	Shell           string
 	Stop            config.StopConfig
 	CleanVolumes    bool
@@ -92,6 +96,7 @@ type CLI struct {
 	cacheDir        string
 	readinessRunner ReadinessRunner
 	eventSink       envruntime.EventSink
+	metrics         *metrics.Registry
 	shell           string
 	followerCancels []context.CancelFunc
 	followerMu      sync.Mutex
@@ -134,6 +139,7 @@ func NewCLI(opts Options) *CLI {
 		cacheDir:        opts.CacheDir,
 		readinessRunner: readinessRunner,
 		eventSink:       opts.EventSink,
+		metrics:         opts.Metrics,
 		shell:           shell,
 	}
 }
@@ -152,7 +158,7 @@ func (c *CLI) Up(ctx context.Context, blueprint string, plan *envruntime.Plan) (
 	startedContainers := []string{}
 	createdVolumes := []string{}
 	fail := func(ref string, cause error) (envruntime.DependencyStartup, error) {
-		c.stopLogFollowers()
+		c.stopFollowers()
 		depErr := envruntime.NewDependencyError(ref, cause)
 		if cleanupErr := c.cleanup(context.WithoutCancel(ctx), network, createdNetwork, startedContainers, createdVolumes); cleanupErr != nil {
 			return envruntime.DependencyStartup{}, errors.Wrapf(depErr, "%v", cleanupErr)
@@ -191,7 +197,8 @@ func (c *CLI) Up(ctx context.Context, blueprint string, plan *envruntime.Plan) (
 				return fail(dep.Ref, err)
 			}
 		}
-		c.startLogFollower(ctx, name, dep.Ref, logSince)
+		c.followLogs(ctx, name, dep.Ref, logSince)
+		c.followStats(ctx, name, dep.Ref)
 		env, err := dependencyPortEnv(name, dep, mappings, state)
 		if err != nil {
 			return fail(dep.Ref, err)
@@ -204,10 +211,34 @@ func (c *CLI) Up(ctx context.Context, blueprint string, plan *envruntime.Plan) (
 	return startup, nil
 }
 
-func (c *CLI) startLogFollower(ctx context.Context, name string, ref string, since time.Time) {
+func (c *CLI) followLogs(ctx context.Context, name string, ref string, since time.Time) {
 	if c.eventSink == nil {
 		return
 	}
+	c.startFollower(ctx, ref, "log", func(ctx context.Context) error {
+		stdout := envruntime.NewEventWriter(c.eventSink, ref, "stdout")
+		stderr := envruntime.NewEventWriter(c.eventSink, ref, "stderr")
+		defer func() {
+			_ = stdout.Close()
+			_ = stderr.Close()
+		}()
+		return c.backend.FollowContainerLogs(ctx, name, since, stdout, stderr)
+	})
+}
+
+func (c *CLI) followStats(ctx context.Context, name string, ref string) {
+	if c.metrics == nil {
+		return
+	}
+	c.startFollower(ctx, ref, "stats", func(ctx context.Context) error {
+		defer c.metrics.Remove(ref)
+		return c.backend.FollowContainerStats(ctx, name, func(sample metrics.Sample) {
+			c.metrics.Record(ref, sample)
+		})
+	})
+}
+
+func (c *CLI) startFollower(ctx context.Context, ref string, stream string, follow func(context.Context) error) {
 	followCtx, cancel := context.WithCancel(ctx)
 	c.followerMu.Lock()
 	c.followerCancels = append(c.followerCancels, cancel)
@@ -215,23 +246,19 @@ func (c *CLI) startLogFollower(ctx context.Context, name string, ref string, sin
 	c.followerMu.Unlock()
 	go func() {
 		defer c.followerWG.Done()
-		stdout := envruntime.NewEventWriter(c.eventSink, ref, "stdout")
-		stderr := envruntime.NewEventWriter(c.eventSink, ref, "stderr")
-		err := c.backend.FollowContainerLogs(followCtx, name, since, stdout, stderr)
-		_ = stdout.Close()
-		_ = stderr.Close()
-		if err != nil && (followCtx.Err() == nil || !errors.Is(err, followCtx.Err())) {
+		err := follow(followCtx)
+		if c.eventSink != nil && err != nil && (followCtx.Err() == nil || !errors.Is(err, followCtx.Err())) {
 			c.eventSink.Emit(envruntime.Event{
 				Type:   envruntime.EventProcessOutput,
 				Ref:    ref,
 				Stream: "stderr",
-				Line:   "dependency log stream failed: " + err.Error(),
+				Line:   "dependency " + stream + " stream failed: " + err.Error(),
 			})
 		}
 	}()
 }
 
-func (c *CLI) stopLogFollowers() {
+func (c *CLI) stopFollowers() {
 	c.followerMu.Lock()
 	cancels := c.followerCancels
 	c.followerCancels = nil
@@ -394,7 +421,7 @@ func (r shellReadinessRunner) Run(ctx context.Context, shell string, command str
 }
 
 func (c *CLI) Down(ctx context.Context, blueprint string, plan *envruntime.Plan) error {
-	c.stopLogFollowers()
+	c.stopFollowers()
 	var removals errgroup.Group
 	for _, dep := range plan.Dependencies {
 		name := c.containerName(blueprint, dep)
@@ -626,6 +653,49 @@ func (b sdkBackend) FollowContainerLogs(ctx context.Context, name string, since 
 	}
 	_, err = stdcopy.StdCopy(stdout, stderr, stream)
 	return err
+}
+
+func (b sdkBackend) FollowContainerStats(ctx context.Context, name string, record func(metrics.Sample)) error {
+	cli, err := b.client(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = cli.Close() }()
+	stats, err := cli.ContainerStats(ctx, name, client.ContainerStatsOptions{Stream: true})
+	if err != nil {
+		return errors.Wrapf(err, "follow docker container %s stats", name)
+	}
+	defer func() { _ = stats.Body.Close() }()
+	decoder := json.NewDecoder(stats.Body)
+	for {
+		var response container.StatsResponse
+		if err := decoder.Decode(&response); err != nil {
+			if ctx.Err() != nil || errors.Is(err, io.EOF) {
+				return nil
+			}
+			return errors.Wrapf(err, "read docker container %s stats", name)
+		}
+		record(containerSample(response))
+	}
+}
+
+func containerSample(stats container.StatsResponse) metrics.Sample {
+	current, previous := stats.CPUStats, stats.PreCPUStats
+	sample := metrics.Sample{MemBytes: memoryWithoutCache(stats.MemoryStats)}
+	used := float64(current.CPUUsage.TotalUsage) - float64(previous.CPUUsage.TotalUsage)
+	available := float64(current.SystemUsage) - float64(previous.SystemUsage)
+	if previous.SystemUsage > 0 && used > 0 && available > 0 {
+		sample.CPU = used / available * 100
+	}
+	return sample
+}
+
+func memoryWithoutCache(memory container.MemoryStats) uint64 {
+	cache, cgroupV1 := memory.Stats["total_inactive_file"]
+	if !cgroupV1 {
+		cache = memory.Stats["inactive_file"]
+	}
+	return memory.Usage - min(cache, memory.Usage)
 }
 
 func (b sdkBackend) WaitContainer(ctx context.Context, name string) (int64, error) {

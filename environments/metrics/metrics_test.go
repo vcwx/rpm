@@ -124,3 +124,31 @@ func TestSamplerResetsCPUOnPIDChange(t *testing.T) {
 		t.Fatalf("cpu must reset to 0 after a pid change, got %v", got)
 	}
 }
+
+func TestSamplerIncludesRecordedSamplesUntilRemoved(t *testing.T) {
+	registry := NewRegistry()
+	registry.track("api:serve", 100)
+	registry.Record("postgres", Sample{CPU: 5, MemBytes: 1})
+	registry.Record("postgres", Sample{CPU: 10, MemBytes: 300})
+	sampler := &processSampler{
+		registry: registry,
+		usage: func(context.Context, []int32) map[int32]processUsage {
+			return map[int32]processUsage{100: {memBytes: 200}}
+		},
+		now: time.Now,
+	}
+
+	snapshot := sampler.Sample(context.Background())
+	if got := snapshot.Targets["postgres"]; got != (Sample{CPU: 10, MemBytes: 300}) {
+		t.Fatalf("expected the latest recorded sample, got %+v", got)
+	}
+	if snapshot.Total != (Sample{CPU: 10, MemBytes: 500}) {
+		t.Fatalf("total must include recorded samples, got %+v", snapshot.Total)
+	}
+
+	registry.Remove("postgres")
+	snapshot = sampler.Sample(context.Background())
+	if _, ok := snapshot.Targets["postgres"]; ok || snapshot.Total.MemBytes != 200 {
+		t.Fatalf("removed samples must not be reported, got %+v", snapshot)
+	}
+}
