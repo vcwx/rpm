@@ -3,14 +3,9 @@ package envtui
 import "strconv"
 
 const (
-	zoneRestartAll = "rpm/restart-all"
-	zoneDeps       = "rpm/deps"
-	zoneFocus      = "rpm/focus"
-	zoneFilter     = "rpm/filter"
-	zoneQuit       = "rpm/quit"
-	zoneLog        = "rpm/log"
-	zoneConfirm    = "rpm/confirm"
-	zoneCancel     = "rpm/cancel"
+	zoneLatest  = "latest"
+	zoneConfirm = "confirm"
+	zoneCancel  = "cancel"
 )
 
 func zoneRow(prefix string, index int) string {
@@ -19,4 +14,8 @@ func zoneRow(prefix string, index int) string {
 
 func zoneRestart(prefix string, index int) string {
 	return prefix + "restart/" + strconv.Itoa(index)
+}
+
+func zoneKey(prefix string, key string) string {
+	return prefix + "key/" + key
 }

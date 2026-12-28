@@ -55,7 +55,7 @@ func toggleSelectionItem(state selectionState) selectionState {
 }
 
 func toggleGroupSelection(state selectionState, group SelectionItem) selectionState {
-	indexes := visibleGroupIndexes(state.items, group)
+	indexes := groupIndexes(state.items, group)
 	shouldSelect := false
 	for _, index := range indexes {
 		if !state.items[index].Selected {
@@ -97,10 +97,10 @@ func toggleGroupExpansion(state selectionState) selectionState {
 	return state
 }
 
-func visibleGroupIndexes(items []SelectionItem, group SelectionItem) []int {
+func groupIndexes(items []SelectionItem, group SelectionItem) []int {
 	indexes := make([]int, 0)
 	for i, item := range items {
-		if item.Group != group.Group || item.Header || item.Expandable || item.Hidden {
+		if item.Group != group.Group || item.Header || item.Expandable {
 			continue
 		}
 		indexes = append(indexes, i)

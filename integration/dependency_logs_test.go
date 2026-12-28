@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vcwx/rpm/actions"
 	rootconfig "github.com/vcwx/rpm/config"
+	"github.com/vcwx/rpm/environments/metrics"
 	envruntime "github.com/vcwx/rpm/environments/runtime"
 	"github.com/vcwx/rpm/environments/runtime/docker"
 )
@@ -160,6 +161,10 @@ func (b *controlledLogBackend) EnsureContainer(context.Context, docker.Container
 
 func (b *controlledLogBackend) FollowContainerLogs(ctx context.Context, _ string, _ time.Time, stdout io.Writer, stderr io.Writer) error {
 	return b.follow(ctx, stdout, stderr)
+}
+
+func (b *controlledLogBackend) FollowContainerStats(context.Context, string, func(metrics.Sample)) error {
+	return nil
 }
 
 func (b *controlledLogBackend) WaitContainer(ctx context.Context, _ string) (int64, error) {

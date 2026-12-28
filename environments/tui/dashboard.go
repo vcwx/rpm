@@ -8,17 +8,14 @@ import (
 	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/harmonica"
+	"github.com/charmbracelet/lipgloss"
 	zone "github.com/lrstanley/bubblezone"
 	"github.com/vcwx/rpm/environments/metrics"
 )
 
 const (
-	animationFPS  = 30
-	stackWidth    = 90
-	logFloorWidth = 60
-	leftPanelMin  = 28
-	settleEpsilon = 0.004
+	copyLineCount = 50
+	wheelRows     = 3
 )
 
 type dashboardModel struct {
@@ -27,6 +24,7 @@ type dashboardModel struct {
 	zonePrefix string
 	controller Controller
 	ctx        context.Context
+	copyText   func(string) error
 
 	state envState
 
@@ -38,10 +36,14 @@ type dashboardModel struct {
 	filter    string
 	showHelp  bool
 
-	logScroll  int
-	autoScroll bool
-	wrapLogs   bool
-	selected   string
+	selected string
+	logs     logPane
+
+	pointerX     int
+	pointerY     int
+	edgeTicking  bool
+	notice       string
+	noticeSerial int
 
 	stopping bool
 	finished bool
@@ -49,9 +51,6 @@ type dashboardModel struct {
 
 	animate      bool
 	ticking      bool
-	spring       harmonica.Spring
-	barPos       float64
-	barVel       float64
 	spinnerTicks int
 
 	targetMetrics map[string]metrics.Sample
@@ -69,9 +68,7 @@ func newDashboardModel(t *theme, mgr *zone.Manager, controller Controller, bluep
 		state:         newEnvState(blueprint),
 		width:         100,
 		height:        30,
-		autoScroll:    true,
 		animate:       animate,
-		spring:        harmonica.NewSpring(harmonica.FPS(animationFPS), 6.0, 0.85),
 		targetMetrics: make(map[string]metrics.Sample),
 		startedAt:     time.Now(),
 	}
@@ -82,64 +79,42 @@ func (m dashboardModel) Init() tea.Cmd {
 }
 
 func (m dashboardModel) Update(in tea.Msg) (tea.Model, tea.Cmd) {
+	m.resizeLogs()
 	switch msg := in.(type) {
 	case tea.WindowSizeMsg:
-		if m.width != msg.Width {
-			m.logScroll = 0
-		}
 		m.width = msg.Width
 		m.height = msg.Height
-		next, cmd := m.scheduleTick()
-		return next, cmd
-	case eventMsg:
-		before, beforeOK := m.selectedUnit()
-		m.state = applyEvent(m.state, msg.event)
-		m.reconcileSelection()
-		after, afterOK := m.selectedUnit()
-		if !beforeOK || !afterOK || before.Ref != after.Ref {
-			m.logScroll = 0
-		} else if after.OutputCount > before.OutputCount {
-			if m.autoScroll {
-				m.logScroll = 0
-			} else {
-				added := after.OutputCount - before.OutputCount
-				if added > len(after.Output) {
-					added = len(after.Output)
-				}
-				for _, line := range after.Output[len(after.Output)-added:] {
-					m.logScroll += len(m.logLineRows(line, m.logInteriorWidth()))
-				}
-			}
+	case eventsMsg:
+		for _, event := range msg {
+			m.state = applyEvent(m.state, event)
 		}
-		next, cmd := m.scheduleTick()
-		return next, cmd
+		return m.scheduleTick()
 	case metricsMsg:
 		m.targetMetrics = msg.snapshot.Targets
 		m.metricsTotal = msg.snapshot.Total
-		return m, nil
 	case runnerDoneMsg:
 		m.finished = true
 		m.runErr = msg.err
 		return m, tea.Quit
 	case tickMsg:
 		m.ticking = false
-		return m.advance()
+		m.spinnerTicks++
+		return m.scheduleTick()
+	case edgeTickMsg:
+		m.edgeTicking = false
+		return m.scrollPastEdge()
+	case noticeMsg:
+		return m.notify(string(msg))
+	case noticeExpiredMsg:
+		if msg.serial == m.noticeSerial {
+			m.notice = ""
+		}
 	case tea.MouseMsg:
 		return m.handleMouse(msg)
 	case tea.KeyMsg:
 		return m.handleKey(msg)
 	}
 	return m, nil
-}
-
-func (m dashboardModel) advance() (tea.Model, tea.Cmd) {
-	if !m.animate {
-		return m, nil
-	}
-	target := m.runningFraction()
-	m.barPos, m.barVel = m.spring.Update(m.barPos, m.barVel, target)
-	m.spinnerTicks++
-	return m.scheduleTick()
 }
 
 func (m dashboardModel) scheduleTick() (dashboardModel, tea.Cmd) {
@@ -151,10 +126,6 @@ func (m dashboardModel) scheduleTick() (dashboardModel, tea.Cmd) {
 }
 
 func (m dashboardModel) needsAnimation() bool {
-	target := m.runningFraction()
-	if absf(m.barPos-target) > settleEpsilon || absf(m.barVel) > settleEpsilon {
-		return true
-	}
 	for _, unit := range m.state.units {
 		if unit.Status == statusReloading || unit.Status == statusStarting {
 			return true
@@ -163,126 +134,122 @@ func (m dashboardModel) needsAnimation() bool {
 	return false
 }
 
-func (m dashboardModel) runningFraction() float64 {
-	total, running := 0, 0
-	for _, unit := range m.state.units {
-		if unit.Kind == kindDependency {
-			continue
-		}
-		total++
-		if unit.Status == statusRunning {
-			running++
-		}
-	}
-	if total == 0 {
-		for _, unit := range m.state.units {
-			total++
-			if unit.Status == statusRunning {
-				running++
-			}
-		}
-	}
-	if total == 0 {
-		return 0
-	}
-	return clamp01(float64(running) / float64(total))
+func (m dashboardModel) notify(text string) (dashboardModel, tea.Cmd) {
+	m.notice = text
+	m.noticeSerial++
+	return m, expireNotice(m.noticeSerial)
 }
 
-func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m dashboardModel) handleKey(msg tea.KeyMsg) (dashboardModel, tea.Cmd) {
 	key := msg.String()
-	if m.showHelp {
+	switch {
+	case key == "ctrl+c":
+		return m.requestStop()
+	case m.showHelp:
 		if matchKey(key, "?", "esc", "enter", "q") {
 			m.showHelp = false
 		}
 		return m, nil
+	case m.filtering:
+		return m.handleFilterKey(msg), nil
 	}
-	if m.filtering {
-		return m.handleFilterKey(msg)
-	}
-	switch {
-	case matchKey(key, "q", "ctrl+c"):
+	return m.handleShortcut(key)
+}
+
+func (m dashboardModel) handleShortcut(key string) (dashboardModel, tea.Cmd) {
+	switch key {
+	case "q":
 		return m.requestStop()
-	case matchKey(key, "up", "k"):
-		m.moveSelection(-1)
-		m.logScroll = 0
-		return m, nil
-	case matchKey(key, "down", "j"):
-		m.moveSelection(1)
-		m.logScroll = 0
-		return m, nil
-	case matchKey(key, "pgup"):
-		m.logScroll += 5
-		return m, nil
-	case matchKey(key, "pgdown"):
-		m.logScroll -= 5
-		if m.logScroll < 0 {
-			m.logScroll = 0
+	case "up", "k":
+		m.move(-1)
+	case "down", "j":
+		m.move(1)
+	case "pgup":
+		m.logs.scroll(m.logSource(), -m.logs.height)
+	case "pgdown":
+		m.logs.scroll(m.logSource(), m.logs.height)
+	case "g", "home":
+		m.logs.scrollToTop(m.logSource())
+	case "G", "end":
+		m.logs.follow()
+	case "w":
+		m.logs.wrap = !m.logs.wrap
+	case "s":
+		if m.logs.paused {
+			m.logs.follow()
+		} else {
+			m.logs.pause(m.logSource())
 		}
-		return m, nil
-	case matchKey(key, "W"):
-		m.wrapLogs = !m.wrapLogs
-		m.logScroll = 0
-		return m, nil
-	case matchKey(key, "S"):
-		m.autoScroll = !m.autoScroll
-		if m.autoScroll {
-			m.logScroll = 0
+	case "c":
+		text, lines := m.logSource().tail(copyLineCount)
+		if lines == 0 {
+			return m.notify("Nothing to copy yet")
 		}
-		return m, nil
-	case matchKey(key, "r"):
-		return m, m.restartSelected()
-	case matchKey(key, "R"):
+		return m, m.copyLogs(text)
+	case "r":
+		if cmd := m.restartSelected(); cmd != nil {
+			return m, cmd
+		}
+		return m.notify("Select a target to restart")
+	case "R":
 		return m, m.restartAll()
-	case matchKey(key, "d"):
-		m.state.showDependencies = !m.state.showDependencies
-		m.reconcileSelection()
-		return m, nil
-	case matchKey(key, "f"):
+	case "d":
+		m.toggleDependencies()
+	case "f":
 		m.focusMode = !m.focusMode
-		m.logScroll = 0
-		return m, nil
-	case matchKey(key, "/"):
+	case "/":
 		m.filtering = true
-		return m, nil
-	case matchKey(key, "?"):
+	case "?":
 		m.showHelp = true
-		return m, nil
+	case "esc":
+		m.dismiss()
 	}
 	return m, nil
 }
 
-func (m dashboardModel) handleFilterKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m dashboardModel) handleFilterKey(msg tea.KeyMsg) dashboardModel {
 	switch msg.String() {
 	case "esc":
 		m.filtering = false
 		m.filter = ""
-		m.reconcileSelection()
-		return m, nil
 	case "enter":
 		m.filtering = false
-		return m, nil
 	case "backspace":
-		if m.filter != "" {
-			_, size := utf8.DecodeLastRuneInString(m.filter)
-			m.filter = m.filter[:len(m.filter)-size]
-		}
-		m.reconcileSelection()
-		return m, nil
+		_, size := utf8.DecodeLastRuneInString(m.filter)
+		m.filter = m.filter[:len(m.filter)-size]
+		m.selectMatch()
 	case "up":
 		m.moveSelection(-1)
-		return m, nil
 	case "down":
 		m.moveSelection(1)
-		return m, nil
+	default:
+		if msg.Type == tea.KeyRunes {
+			m.filter += string(msg.Runes)
+			m.selectMatch()
+		}
 	}
-	if msg.Type == tea.KeyRunes {
-		m.filter += string(msg.Runes)
-		m.reconcileSelection()
-	}
-	return m, nil
+	return m
 }
 
-func (m dashboardModel) requestStop() (tea.Model, tea.Cmd) {
+func (m *dashboardModel) dismiss() {
+	switch {
+	case m.logs.selection.active:
+		m.logs.selection = logSelection{}
+	case m.filter != "":
+		m.filter = ""
+	default:
+		m.focusMode = false
+	}
+}
+
+func (m *dashboardModel) toggleDependencies() {
+	m.state.showDependencies = !m.state.showDependencies
+	if unit, ok := m.selectedUnit(); ok && unit.Kind == kindDependency && !m.state.showDependencies {
+		m.selectRef("")
+	}
+}
+
+func (m dashboardModel) requestStop() (dashboardModel, tea.Cmd) {
 	if m.stopping {
 		return m, tea.Quit
 	}
@@ -298,132 +265,215 @@ func (m dashboardModel) requestStop() (tea.Model, tea.Cmd) {
 
 func (m dashboardModel) restartSelected() tea.Cmd {
 	unit, ok := m.selectedUnit()
-	if !ok || unit.Kind != kindTarget || m.controller == nil {
+	if !ok || unit.Kind != kindTarget {
 		return nil
 	}
-	controller := m.controller
-	ctx := m.dispatchContext()
-	ref := unit.Ref
-	return func() tea.Msg {
-		_ = controller.Restart(ctx, ref)
-		return nil
-	}
+	return m.restart(unit.Ref)
+}
+
+func (m dashboardModel) restart(ref string) tea.Cmd {
+	return m.dispatch(func(ctx context.Context, controller Controller) error {
+		return controller.Restart(ctx, ref)
+	})
 }
 
 func (m dashboardModel) restartAll() tea.Cmd {
+	return m.dispatch(func(ctx context.Context, controller Controller) error {
+		return controller.RestartAll(ctx)
+	})
+}
+
+func (m dashboardModel) dispatch(action func(context.Context, Controller) error) tea.Cmd {
 	if m.controller == nil {
 		return nil
 	}
 	controller := m.controller
-	ctx := m.dispatchContext()
+	ctx := m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return func() tea.Msg {
-		_ = controller.RestartAll(ctx)
+		if err := action(ctx, controller); err != nil {
+			return noticeMsg("Restart failed: " + err.Error())
+		}
 		return nil
 	}
 }
 
-func (m dashboardModel) dispatchContext() context.Context {
-	if m.ctx != nil {
-		return m.ctx
+func (m dashboardModel) copyLogs(text string) tea.Cmd {
+	copyText := m.copyText
+	return func() tea.Msg {
+		if err := copyText(text); err != nil {
+			return noticeMsg("Copy failed: " + err.Error())
+		}
+		lines := strings.Count(text, "\n") + 1
+		if lines == 1 {
+			return noticeMsg("Copied 1 line")
+		}
+		return noticeMsg(fmt.Sprintf("Copied %d lines", lines))
 	}
-	return context.Background()
 }
 
-func (m dashboardModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if msg.Action != tea.MouseActionPress {
-		return m, nil
-	}
-	if msg.Button == tea.MouseButtonWheelUp && m.zones.Get(zoneLog).InBounds(msg) {
-		m.logScroll++
-		return m, nil
-	}
-	if msg.Button == tea.MouseButtonWheelDown && m.zones.Get(zoneLog).InBounds(msg) {
-		if m.logScroll > 0 {
-			m.logScroll--
-		}
-		return m, nil
-	}
-	if msg.Button != tea.MouseButtonLeft {
-		return m, nil
-	}
+func (m dashboardModel) handleMouse(msg tea.MouseMsg) (dashboardModel, tea.Cmd) {
 	switch {
-	case m.zones.Get(m.zonePrefix + zoneRestartAll).InBounds(msg):
-		return m, m.restartAll()
-	case m.zones.Get(m.zonePrefix + zoneDeps).InBounds(msg):
-		m.state.showDependencies = !m.state.showDependencies
-		m.reconcileSelection()
-		return m, nil
-	case m.zones.Get(m.zonePrefix + zoneFocus).InBounds(msg):
-		m.focusMode = !m.focusMode
-		m.logScroll = 0
-		return m, nil
-	case m.zones.Get(m.zonePrefix + zoneFilter).InBounds(msg):
-		m.filtering = !m.filtering
-		return m, nil
-	case m.zones.Get(m.zonePrefix + zoneQuit).InBounds(msg):
-		return m.requestStop()
-	}
-	visible := m.visibleUnits()
-	for i, unit := range visible {
-		if m.zones.Get(zoneRestart(m.zonePrefix, i)).InBounds(msg) {
-			if unit.Kind == kindTarget {
-				m.selected = unit.Ref
-				return m, m.restartSelected()
-			}
-		}
-		if m.zones.Get(zoneRow(m.zonePrefix, i)).InBounds(msg) {
-			m.selected = unit.Ref
-			m.logScroll = 0
-			return m, nil
-		}
+	case msg.Action == tea.MouseActionRelease:
+		return m.releaseLogs()
+	case msg.Action == tea.MouseActionMotion:
+		return m.dragLogs(msg)
+	case msg.Button == tea.MouseButtonWheelUp:
+		return m.wheel(msg, -1), nil
+	case msg.Button == tea.MouseButtonWheelDown:
+		return m.wheel(msg, 1), nil
+	case msg.Button == tea.MouseButtonLeft:
+		return m.click(msg)
 	}
 	return m, nil
 }
 
-func (m *dashboardModel) moveSelection(delta int) {
-	visible := m.visibleUnits()
-	if len(visible) == 0 {
-		m.selected = ""
-		return
+func (m dashboardModel) wheel(msg tea.MouseMsg, direction int) dashboardModel {
+	layout := m.layout()
+	switch {
+	case m.showHelp:
+	case layout.logs.contains(msg.X, msg.Y):
+		m.logs.scroll(m.logSource(), direction*wheelRows)
+	case layout.roster.contains(msg.X, msg.Y):
+		m.moveSelection(direction)
 	}
-	index := m.selectedIndex(visible)
-	index += delta
-	if index < 0 {
-		index = 0
-	}
-	if index > len(visible)-1 {
-		index = len(visible) - 1
-	}
-	m.selected = visible[index].Ref
+	return m
 }
 
-func (m *dashboardModel) reconcileSelection() {
-	visible := m.visibleUnits()
-	if len(visible) == 0 {
-		m.selected = ""
+func (m dashboardModel) click(msg tea.MouseMsg) (dashboardModel, tea.Cmd) {
+	if m.showHelp {
+		m.showHelp = false
+		return m, nil
+	}
+	if m.logs.paused && m.clicked(m.zonePrefix+zoneLatest, msg) {
+		m.logs.follow()
+		return m, nil
+	}
+	if area := m.layout().logs.interior(); area.contains(msg.X, msg.Y) {
+		m.logs.press(m.logSource(), msg.X-area.x, msg.Y-area.y)
+		return m, nil
+	}
+	for _, hint := range dashboardHints {
+		if m.clicked(zoneKey(m.zonePrefix, hint.keys), msg) {
+			m.filtering = false
+			return m.handleShortcut(hint.keys)
+		}
+	}
+	if m.focusMode {
+		return m, nil
+	}
+	if m.clicked(zoneRow(m.zonePrefix, 0), msg) {
+		m.selectRef("")
+		return m, nil
+	}
+	for i, unit := range m.visibleUnits() {
+		if !m.clicked(zoneRow(m.zonePrefix, i+1), msg) {
+			continue
+		}
+		m.selectRef(unit.Ref)
+		if unit.Kind == kindTarget && m.clicked(zoneRestart(m.zonePrefix, i+1), msg) {
+			return m, m.restart(unit.Ref)
+		}
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m dashboardModel) clicked(id string, msg tea.MouseMsg) bool {
+	return m.zones.Get(id).InBounds(msg)
+}
+
+func (m dashboardModel) dragLogs(msg tea.MouseMsg) (dashboardModel, tea.Cmd) {
+	if !m.logs.selection.dragging {
+		return m, nil
+	}
+	area := m.layout().logs.interior()
+	m.pointerX, m.pointerY = msg.X-area.x, msg.Y-area.y
+	m.logs.drag(m.logSource(), m.pointerX, m.pointerY)
+	return m.scheduleEdgeTick()
+}
+
+func (m dashboardModel) releaseLogs() (dashboardModel, tea.Cmd) {
+	if !m.logs.selection.dragging {
+		return m, nil
+	}
+	m.logs.release()
+	text := m.logs.selectedText(m.logSource())
+	if text == "" {
+		return m, nil
+	}
+	return m, m.copyLogs(text)
+}
+
+func (m dashboardModel) scrollPastEdge() (dashboardModel, tea.Cmd) {
+	rows := m.rowsPastEdge()
+	if rows == 0 {
+		return m, nil
+	}
+	source := m.logSource()
+	m.logs.scroll(source, rows)
+	m.logs.drag(source, m.pointerX, m.pointerY)
+	return m.scheduleEdgeTick()
+}
+
+func (m dashboardModel) scheduleEdgeTick() (dashboardModel, tea.Cmd) {
+	if m.edgeTicking || m.rowsPastEdge() == 0 {
+		return m, nil
+	}
+	m.edgeTicking = true
+	return m, edgeTick()
+}
+
+func (m dashboardModel) rowsPastEdge() int {
+	switch {
+	case !m.logs.selection.dragging:
+		return 0
+	case m.pointerY < 0:
+		return m.pointerY
+	default:
+		return max(0, m.pointerY-m.logs.height+1)
+	}
+}
+
+func (m *dashboardModel) move(delta int) {
+	if m.focusMode {
+		m.logs.scroll(m.logSource(), delta)
 		return
 	}
-	for _, unit := range visible {
-		if unit.Ref == m.selected {
-			return
-		}
+	m.moveSelection(delta)
+}
+
+func (m *dashboardModel) moveSelection(delta int) {
+	visible := m.visibleUnits()
+	index := min(max(m.selectedIndex(visible)+delta, 0), len(visible))
+	if index == 0 {
+		m.selectRef("")
+		return
 	}
-	all := orderUnits(m.state.units, m.state.showDependencies)
-	if m.state.selected >= 0 && m.state.selected < len(all) {
-		ref := all[m.state.selected].Ref
-		for _, unit := range visible {
-			if unit.Ref == ref {
-				m.selected = ref
-				return
-			}
-		}
+	m.selectRef(visible[index-1].Ref)
+}
+
+func (m *dashboardModel) selectMatch() {
+	visible := m.visibleUnits()
+	if m.filter == "" || len(visible) == 0 || m.selectedIndex(visible) > 0 {
+		return
 	}
-	m.selected = visible[0].Ref
+	m.selectRef(visible[0].Ref)
+}
+
+func (m *dashboardModel) selectRef(ref string) {
+	if m.selected == ref {
+		return
+	}
+	m.selected = ref
+	m.logs.reset()
 }
 
 func (m dashboardModel) visibleUnits() []unitState {
 	ordered := orderUnits(m.state.units, m.state.showDependencies)
-	if strings.TrimSpace(m.filter) == "" {
+	if m.filter == "" {
 		return ordered
 	}
 	filtered := make([]unitState, 0, len(ordered))
@@ -438,79 +488,67 @@ func (m dashboardModel) visibleUnits() []unitState {
 func (m dashboardModel) selectedIndex(visible []unitState) int {
 	for i, unit := range visible {
 		if unit.Ref == m.selected {
-			return i
+			return i + 1
 		}
 	}
 	return 0
 }
 
 func (m dashboardModel) selectedUnit() (unitState, bool) {
-	visible := m.visibleUnits()
-	if len(visible) == 0 {
-		return unitState{}, false
+	for _, unit := range m.state.units {
+		if unit.Ref == m.selected {
+			return unit, true
+		}
 	}
-	return visible[m.selectedIndex(visible)], true
+	return unitState{}, false
 }
 
-func absf(v float64) float64 {
-	if v < 0 {
-		return -v
+func (m dashboardModel) logSource() logSource {
+	if unit, ok := m.selectedUnit(); ok {
+		return logSource{
+			count: len(unit.Output),
+			line:  func(index int) string { return unit.Output[index] },
+		}
 	}
-	return v
+	lines := m.state.bundleOutput
+	prefixes, width := m.bundlePrefixes()
+	return logSource{
+		count:  len(lines),
+		indent: width,
+		line: func(index int) string {
+			return prefixes[lines[index].ref] + lines[index].text
+		},
+	}
+}
+
+func (m dashboardModel) bundlePrefixes() (map[string]string, int) {
+	tags := bundleTags(m.state.units)
+	width := 0
+	for _, tag := range tags {
+		width = max(width, lipgloss.Width(tag.name))
+	}
+	prefixes := make(map[string]string, len(tags))
+	for ref, tag := range tags {
+		padding := strings.Repeat(" ", width-lipgloss.Width(tag.name)+1)
+		prefixes[ref] = m.theme.bundle(tag.color).Render("["+tag.name+"]") + padding
+	}
+	return prefixes, width + len("[] ")
 }
 
 func subsequenceMatch(pattern, target string) bool {
-	pattern = strings.ToLower(pattern)
-	target = strings.ToLower(target)
-	if pattern == "" {
-		return true
-	}
-	i := 0
-	for _, r := range target {
-		if rune(pattern[i]) == r {
-			i++
-			if i == len(pattern) {
-				return true
-			}
+	remaining := []rune(strings.ToLower(pattern))
+	for _, r := range strings.ToLower(target) {
+		if len(remaining) > 0 && remaining[0] == r {
+			remaining = remaining[1:]
 		}
 	}
-	return false
-}
-
-func truncate(s string, width int) string {
-	if width <= 0 {
-		return ""
-	}
-	if utf8.RuneCountInString(s) <= width {
-		return s
-	}
-	if width == 1 {
-		return "…"
-	}
-	runes := []rune(s)
-	return string(runes[:width-1]) + "…"
-}
-
-func padRight(s string, width int) string {
-	gap := width - utf8.RuneCountInString(s)
-	if gap <= 0 {
-		return s
-	}
-	return s + strings.Repeat(" ", gap)
-}
-
-func padLeft(s string, width int) string {
-	gap := width - utf8.RuneCountInString(s)
-	if gap <= 0 {
-		return s
-	}
-	return strings.Repeat(" ", gap) + s
+	return len(remaining) == 0
 }
 
 func formatDuration(d time.Duration) string {
-	if d < 0 {
-		d = 0
+	total := int(max(d, 0).Seconds())
+	if total >= 3600 {
+		return fmt.Sprintf("%d:%02d:%02d", total/3600, total/60%60, total%60)
 	}
-	total := int(d.Seconds())
 	return fmt.Sprintf("%02d:%02d", total/60, total%60)
 }

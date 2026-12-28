@@ -21,6 +21,7 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 	"github.com/vcwx/rpm/actions"
 	rootconfig "github.com/vcwx/rpm/config"
+	"github.com/vcwx/rpm/environments/metrics"
 	envruntime "github.com/vcwx/rpm/environments/runtime"
 	"github.com/vcwx/rpm/environments/runtime/docker"
 )
@@ -1551,6 +1552,10 @@ func (b *recordingBackend) EnsureContainer(_ context.Context, spec docker.Contai
 }
 
 func (b *recordingBackend) FollowContainerLogs(context.Context, string, time.Time, io.Writer, io.Writer) error {
+	return nil
+}
+
+func (b *recordingBackend) FollowContainerStats(context.Context, string, func(metrics.Sample)) error {
 	return nil
 }
 

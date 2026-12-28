@@ -1,6 +1,7 @@
 package envtui
 
 import (
+	"fmt"
 	"testing"
 
 	envruntime "github.com/vcwx/rpm/environments/runtime"
@@ -69,15 +70,15 @@ func TestApplyEventKeepsDeclaredKind(t *testing.T) {
 	}
 }
 
-func TestAppendOutputRingCap(t *testing.T) {
+func TestAppendOutputKeepsFullHistory(t *testing.T) {
 	state := newEnvState("env")
 	state = applyEvent(state, envruntime.Event{Type: envruntime.EventUnitDeclared, Ref: "a", Kind: "target", Status: "running"})
-	for i := 0; i < maxOutputLines+50; i++ {
-		state = applyEvent(state, envruntime.Event{Type: envruntime.EventProcessOutput, Ref: "a", Line: "line"})
+	for i := range 5000 {
+		state = applyEvent(state, envruntime.Event{Type: envruntime.EventProcessOutput, Ref: "a", Line: fmt.Sprintf("line-%d", i)})
 	}
 	unit, _ := find(state.units, "a")
-	if len(unit.Output) != maxOutputLines {
-		t.Fatalf("expected ring cap %d, got %d", maxOutputLines, len(unit.Output))
+	if len(unit.Output) != 5000 || unit.Output[0] != "line-0" || unit.Output[4999] != "line-4999" {
+		t.Fatalf("expected full history, got %d lines", len(unit.Output))
 	}
 }
 
@@ -96,7 +97,7 @@ func TestEnvironmentStoppedPreservesFailed(t *testing.T) {
 	}
 }
 
-func TestOrderUnitsByKindThenStatus(t *testing.T) {
+func TestOrderUnitsByKindThenRef(t *testing.T) {
 	units := []unitState{
 		{Ref: "t1", Kind: kindTarget, Status: statusRunning},
 		{Ref: "d1", Kind: kindDependency, Status: statusRunning},
@@ -139,16 +140,6 @@ func TestVisibleWindowCentersSelection(t *testing.T) {
 	}
 	if s, c := visibleWindow(0, 0, 4); s != 0 || c != 0 {
 		t.Fatalf("empty list should yield empty window")
-	}
-}
-
-func TestClampSelectionBounds(t *testing.T) {
-	state := newEnvState("env")
-	state.units = []unitState{{Ref: "a", Kind: kindTarget, Status: statusRunning}}
-	state.selected = 9
-	state = clampSelection(state)
-	if state.selected != 0 {
-		t.Fatalf("expected clamp to 0, got %d", state.selected)
 	}
 }
 

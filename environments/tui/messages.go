@@ -8,13 +8,14 @@ import (
 	envruntime "github.com/vcwx/rpm/environments/runtime"
 )
 
-const frameInterval = time.Second / 60
+const (
+	spinnerInterval = 100 * time.Millisecond
+	edgeInterval    = 50 * time.Millisecond
+	noticeDuration  = 3 * time.Second
+	metricsInterval = time.Second
+)
 
-const metricsInterval = time.Second
-
-type eventMsg struct {
-	event envruntime.Event
-}
+type eventsMsg []envruntime.Event
 
 type metricsMsg struct {
 	snapshot metrics.Snapshot
@@ -22,10 +23,26 @@ type metricsMsg struct {
 
 type tickMsg struct{}
 
+type edgeTickMsg struct{}
+
+type noticeMsg string
+
+type noticeExpiredMsg struct {
+	serial int
+}
+
 type runnerDoneMsg struct {
 	err error
 }
 
 func tick() tea.Cmd {
-	return tea.Tick(frameInterval, func(time.Time) tea.Msg { return tickMsg{} })
+	return tea.Tick(spinnerInterval, func(time.Time) tea.Msg { return tickMsg{} })
+}
+
+func edgeTick() tea.Cmd {
+	return tea.Tick(edgeInterval, func(time.Time) tea.Msg { return edgeTickMsg{} })
+}
+
+func expireNotice(serial int) tea.Cmd {
+	return tea.Tick(noticeDuration, func(time.Time) tea.Msg { return noticeExpiredMsg{serial: serial} })
 }

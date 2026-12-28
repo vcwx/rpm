@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"context"
+	"maps"
 	"sync"
 )
 
@@ -15,17 +16,42 @@ type Snapshot struct {
 	Total   Sample
 }
 
+func (s *Snapshot) add(ref string, sample Sample) {
+	s.Targets[ref] = sample
+	s.Total.CPU += sample.CPU
+	s.Total.MemBytes += sample.MemBytes
+}
+
 type Sampler interface {
 	Sample(ctx context.Context) Snapshot
 }
 
 type Registry struct {
-	mu   sync.Mutex
-	pids map[string]int32
+	mu      sync.Mutex
+	pids    map[string]int32
+	samples map[string]Sample
 }
 
 func NewRegistry() *Registry {
-	return &Registry{pids: make(map[string]int32)}
+	return &Registry{pids: make(map[string]int32), samples: make(map[string]Sample)}
+}
+
+func (r *Registry) Record(ref string, sample Sample) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.samples[ref] = sample
+}
+
+func (r *Registry) Remove(ref string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.samples, ref)
+}
+
+func (r *Registry) recorded() map[string]Sample {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return maps.Clone(r.samples)
 }
 
 func (r *Registry) track(ref string, pid int32) {

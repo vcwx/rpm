@@ -56,9 +56,10 @@ func (a *EnvAction) Up(ctx context.Context, opts EnvUpOptions) error {
 
 	shellRunner := envruntime.NewShellProcessRunner(a.config.Repo().Shell, a.out, a.err).WithStop(a.config.Repo().Stop)
 	var processRunner envruntime.ProcessRunner = shellRunner
+	var registry *metrics.Registry
 	var sampler metrics.Sampler
 	if !opts.NonInteractive {
-		registry := metrics.NewRegistry()
+		registry = metrics.NewRegistry()
 		processRunner = metrics.NewProcessRunner(processRunner, registry)
 		sampler = metrics.NewSampler(registry)
 	}
@@ -66,7 +67,7 @@ func (a *EnvAction) Up(ctx context.Context, opts EnvUpOptions) error {
 	runner := envruntime.NewRunner(envruntime.Options{
 		ProcessRunner:    processRunner,
 		ReadinessRunner:  shellRunner,
-		DependencyRunner: a.dockerCLI(sink),
+		DependencyRunner: a.dockerCLI(sink, registry),
 		ReloadWatcher:    envruntime.NewWatcherFactory(),
 		EventSink:        sink,
 		Stop:             a.config.Repo().Stop,
@@ -126,7 +127,7 @@ func (a *EnvAction) Down(ctx context.Context, opts EnvDownOptions) error {
 	}
 
 	runner := envruntime.NewRunner(envruntime.Options{
-		DependencyRunner: a.dockerCLI(nil),
+		DependencyRunner: a.dockerCLI(nil, nil),
 		EventSink:        envruntime.NewLineEventSink(a.out, a.err),
 	})
 	return runner.Down(ctx, plan)
@@ -138,15 +139,16 @@ type EnvPruneOptions struct {
 }
 
 func (a *EnvAction) Prune(ctx context.Context, opts EnvPruneOptions) error {
-	return a.dockerCLI(nil).Prune(ctx, opts.Blueprint, opts.All)
+	return a.dockerCLI(nil, nil).Prune(ctx, opts.Blueprint, opts.All)
 }
 
-func (a *EnvAction) dockerCLI(sink envruntime.EventSink) *runtimedocker.CLI {
+func (a *EnvAction) dockerCLI(sink envruntime.EventSink, registry *metrics.Registry) *runtimedocker.CLI {
 	repo := a.config.Repo()
 	return runtimedocker.NewCLI(runtimedocker.Options{
 		Project:      repo.Project.Name,
 		CacheDir:     a.config.CacheDir(),
 		EventSink:    sink,
+		Metrics:      registry,
 		Shell:        repo.Shell,
 		Stop:         repo.Stop,
 		CleanVolumes: *repo.Env.CleanVolumes,
